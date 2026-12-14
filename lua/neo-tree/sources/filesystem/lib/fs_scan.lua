@@ -9,7 +9,9 @@ local file_nesting = require("neo-tree.sources.common.file-nesting")
 local log = require("neo-tree.log")
 local fs_watch = require("neo-tree.sources.filesystem.lib.fs_watch")
 local git = require("neo-tree.git")
+local git_utils = require("neo-tree.git.utils")
 local events = require("neo-tree.events")
+local nt = require("neo-tree")
 local async = require("plenary.async")
 local ignored = require("neo-tree.sources.filesystem.lib.ignored")
 
@@ -18,64 +20,189 @@ local M = {}
 --- how many entries to load per readdir
 local ENTRIES_BATCH_SIZE = 1000
 
----@param context neotree.sources.filesystem.Context
----@param dir_path string
-local on_directory_loaded = function(context, dir_path)
-  local state = context.state
-  local scanned_folder = context.folders[dir_path]
-  if scanned_folder then
-    scanned_folder.loaded = true
+---@param cwd string Filters what worktrees to view. Should be an ancestor of all the items.
+---@param items neotree.FileItem[]
+---@param possible_worktree_roots string[] Roots of newly-discovered nested repositories found while scanning.
+local mark_gitignored = function(cwd, items, possible_worktree_roots)
+  if vim.in_fast_event() then
+    log.warn("mark_gitignored cannot be called in a fast event", debug.traceback())
+    return
   end
-  if state.use_libuv_file_watcher then
-    local root = context.folders[dir_path]
-    if root then
-      local target_path = root.is_link and root.link_to or root.path
-      local fs_watch_callback = vim.schedule_wrap(function(err, fname)
-        if err then
-          log.error("file_event_callback: ", err)
-          return
-        end
-        if context.is_a_never_show_file(fname) then
-          -- don't fire events for nodes that are designated as "never show"
-          return
-        else
-          events.fire_event(events.FS_EVENT, { afile = target_path })
-        end
-      end)
+  local upward_status_found = false
+  ---@type [string, neotree.git.Status?][]
+  local roots_and_statuses = {}
 
-      log.trace("Adding fs watcher for", target_path)
-      fs_watch.watch_folder(target_path, fs_watch_callback)
+  -- Filter for visible worktrees
+  for worktree_root, worktree in pairs(git.worktrees) do
+    local is_upward = utils.is_subpath(worktree_root, cwd, true)
+    if is_upward or utils.is_subpath(cwd, worktree_root, true) then
+      roots_and_statuses[#roots_and_statuses + 1] =
+        { worktree_root, worktree.status_progress.ignored and worktree.status or nil }
+    end
+    if is_upward then
+      upward_status_found = true
+    end
+  end
+
+  -- Verify statuses for new worktrees
+  if not upward_status_found then
+    local maybe_worktree_root = git_utils.might_be_in_git_repo(cwd)
+    if maybe_worktree_root then
+      possible_worktree_roots[#possible_worktree_roots + 1] = maybe_worktree_root
+    end
+  end
+
+  for _, worktree_root in ipairs(possible_worktree_roots) do
+    local worktree = git.worktrees[worktree_root]
+    if not worktree or not worktree.status then
+      local real_root = git.find_worktree_info(worktree_root)
+      if real_root == worktree_root then
+        roots_and_statuses[#roots_and_statuses + 1] = { worktree_root }
+      end
+    end
+  end
+
+  -- Sort by descending key length since we want to ensure that the most specific worktrees are matched first
+  table.sort(roots_and_statuses, function(a, b)
+    local root_a, root_b = a[1], b[1]
+    return #root_a > #root_b
+  end)
+
+  -- 1. Sort items into per-worktree-root lists
+  local worktree_data = {}
+  for _, root_and_status in ipairs(roots_and_statuses) do
+    local worktree_root, status = unpack(root_and_status)
+    -- Second is list of items within the worktree root
+    worktree_data[worktree_root] = { status, {} }
+  end
+
+  -- Populate the items within the worktree root
+  for _, item in ipairs(items) do
+    for _, root_and_status in ipairs(roots_and_statuses) do
+      local worktree_root = root_and_status[1]
+      local path = item.path
+      if worktree_root ~= path and utils.is_subpath(worktree_root, path, true) then
+        local items_within_root = worktree_data[worktree_root][2]
+        items_within_root[#items_within_root + 1] = item
+        break
+      end
+    end
+  end
+
+  -- 2. Process each root group
+  for worktree_root, data in pairs(worktree_data) do
+    local git_status, items_within_root = unpack(data)
+
+    if not git_status then
+      -- Use ls-files for roots without a current status
+      local paths = {}
+      local item_map = {}
+      for _, item in ipairs(items_within_root) do
+        paths[#paths + 1] = item.path
+        item_map[item.path] = item
+      end
+
+      local ignored_paths = require("neo-tree.git.ls-files").ignored(worktree_root)
+      if not ignored_paths then
+        log.warn("Could not check ignored paths for", worktree_root)
+      else
+        for _, ignored_path in ipairs(ignored_paths) do
+          local item = item_map[ignored_path]
+          if item then
+            item.filtered_by = item.filtered_by or {}
+            item.filtered_by.gitignored = true
+          end
+        end
+      end
+    else
+      -- Rely on the status
+      for _, item in ipairs(items_within_root) do
+        local status =
+          git._find_existing_status_code_in_git_status(git_status, worktree_root, item.path)
+        if status == "!" then
+          item.filtered_by = item.filtered_by or {}
+          item.filtered_by.gitignored = true
+        elseif item.filtered_by then
+          item.filtered_by.gitignored = nil
+        end
+      end
     end
   end
 end
 
 ---@param context neotree.sources.filesystem.Context
 ---@param dir_path string
-local dir_complete = function(context, dir_path)
-  local paths_to_load = context.paths_to_load
-  local folders = context.folders
+local on_directory_loaded = function(context, dir_path)
+  local state = context.state
+  local folder = context.folders[dir_path]
+  if not folder then
+    return
+  end
 
-  on_directory_loaded(context, dir_path)
+  folder.loaded = true
 
-  -- check to see if there are more folders to load
-  local next_path = nil
-  while #paths_to_load > 0 and not next_path do
-    next_path = table.remove(paths_to_load)
-    -- ensure that the path is still valid
-    local success, result = pcall(uv.fs_stat, next_path)
-    -- ensure that the result is a directory
-    if success and result and result.type == "directory" then
-      -- ensure that it is not already loaded
-      local existing = folders[next_path]
-      if existing and existing.loaded then
-        next_path = nil
+  local target_path = folder.is_link and utils.path_join(folder.path, folder.link_to) or folder.path
+
+  -- A folder with a .git entry among its children is the root of its own worktree.
+  -- The tree root is already covered by the source, so only nested repositories are
+  -- left to register here.
+  if nt.config.enable_git_status and folder.path ~= state.path then
+    for _, child in ipairs(folder.children) do
+      if
+        vim.endswith(child.path, utils.path_separator .. ".git")
+        and not git.worktrees[target_path]
+      then
+        context.nested_worktree_roots[#context.nested_worktree_roots + 1] = target_path
+        -- try running a status (and potentially start tracking)
+        if nt.config.git_status_async then
+          git.status_async(target_path, nil, nt.config.git_status_async_options)
+        else
+          vim.schedule(function()
+            git.status(target_path, nil, false)
+          end)
+        end
+        break
       end
-    else
-      -- if the path doesn't exist, skip it
-      next_path = nil
     end
   end
-  return next_path
+
+  if state.use_libuv_file_watcher then
+    -- git folders seem to throw off fs events constantly, ignore them this time.
+    if target_path:find(".git", 1, true) then
+      -- https://git-scm.com/docs/gitrepository-layout
+      -- Git repository comes in two different flavours:
+      -- a .git directory at the root of the working tree;
+      -- a <project>.git directory that is a bare repository (i.e. without its own working tree), that is typically used for exchanging histories with others by pushing into it and fetching from it.
+      -- Also you can have a plain text file .git at the root of your working tree
+
+      -- NOTE: might need better checks for this in the future?
+      if
+        target_path:find(".git\\", 1, true)
+        or target_path:find(".git/", 1, true)
+        or vim.endswith(target_path, ".git")
+      then
+        log.debug("watch_folder(path): Skipping git folder:", target_path)
+        return
+      end
+    end
+    local fs_watch_callback = vim.schedule_wrap(function(err, fname)
+      if err then
+        log.error("file_event_callback: ", err)
+        return
+      end
+
+      if context.is_a_never_show_file(fname) then
+        -- don't fire events for nodes that are designated as "never show"
+        return
+      end
+
+      events.fire_event(events.FS_EVENT, { afile = target_path })
+    end)
+
+    log.trace("Adding fs watcher for", target_path)
+
+    fs_watch.watch_folder(target_path, fs_watch_callback)
+  end
 end
 
 ---@param context neotree.sources.filesystem.Context
@@ -83,15 +210,6 @@ local render_context = function(context)
   local state = context.state
   local root = context.root
   local parent_id = context.parent_id
-
-  if not parent_id and state.use_libuv_file_watcher and state.enable_git_status then
-    log.trace("Starting .git folder watcher")
-    local path = root.path
-    if root.is_link then
-      path = root.link_to
-    end
-    fs_watch.watch_git_index(path, require("neo-tree").config.git_status_async)
-  end
   fs_watch.updated_watched()
 
   if root and root.children then
@@ -110,17 +228,10 @@ local render_context = function(context)
   context.all_items = nil
   context.root = nil
   context.parent_id = nil
-  ---@diagnostic disable-next-line: cast-local-type
-  context = nil
 end
 
----@param context neotree.sources.filesystem.Context
-local should_check_gitignore = function(context)
-  local state = context.state
-  if #context.all_items == 0 then
-    log.debug("No items, skipping git ignored/status lookups")
-    return false
-  end
+---@param state neotree.sources.filesystem.State
+local should_check_gitignore = function(state)
   if state.search_pattern and state.check_gitignore_in_search == false then
     return false
   end
@@ -130,82 +241,27 @@ local should_check_gitignore = function(context)
   if state.enable_git_status == false then
     return false
   end
-  return true
 end
 
 ---@param context neotree.sources.filesystem.Context
-local job_complete_async = function(context)
+---@param skip_render_context boolean?
+local job_complete = function(context, skip_render_context)
   local state = context.state
-  local parent_id = context.parent_id
-
   file_nesting.nest_items(context)
-
-  -- if state.search_pattern and #context.all_items > 50 then
-  --   -- don't do git ignored/status lookups when searching unless we are down to a reasonable number of items
-  --   return context
-  -- end
-  if should_check_gitignore(context) then
-    local mark_ignored_async = async.wrap(function(_state, _all_items, _callback)
-      ---lua-ls can't narrow this properly
-      ---@diagnostic disable-next-line: redundant-parameter
-      git.mark_ignored(_state, _all_items, _callback)
-    end, 3)
-    local all_items = mark_ignored_async(state, context.all_items)
-
-    if parent_id then
-      vim.list_extend(state.git_ignored, all_items)
-    else
-      state.git_ignored = all_items
-    end
-  end
-
   ignored.mark_ignored(state, context.all_items)
+  if should_check_gitignore(state) then
+    mark_gitignored(state.path, context.all_items, context.nested_worktree_roots)
+  end
+  if not skip_render_context then
+    vim.schedule(function()
+      render_context(context)
+    end)
+  end
   return context
-end
-
----@param context neotree.sources.filesystem.Context
-local job_complete = function(context)
-  local state = context.state
-  local parent_id = context.parent_id
-
-  file_nesting.nest_items(context)
-
-  ignored.mark_ignored(state, context.all_items)
-  if should_check_gitignore(context) then
-    if require("neo-tree").config.git_status_async then
-      ---lua-ls can't narrow this properly
-      ---@diagnostic disable-next-line: redundant-parameter
-      git.mark_ignored(state, context.all_items, function(all_items)
-        if parent_id then
-          vim.list_extend(state.git_ignored, all_items)
-        else
-          state.git_ignored = all_items
-        end
-        vim.schedule(function()
-          render_context(context)
-        end)
-      end)
-      return
-    else
-      local all_items = git.mark_ignored(state, context.all_items)
-      if parent_id then
-        vim.list_extend(state.git_ignored, all_items)
-      else
-        state.git_ignored = all_items
-      end
-    end
-    render_context(context)
-  else
-    render_context(context)
-  end
 end
 
 local function create_node(context, node)
   pcall(file_items.create_item, context, node.path, node.type)
-end
-
-local function process_node(context, path)
-  on_directory_loaded(context, path)
 end
 
 ---@param err string libuv error
@@ -257,8 +313,6 @@ local function get_children_async(path, callback)
       return
     end
     local readdir_batch
-    ---@param _ string?
-    ---@param stats uv.fs_readdir.entry[]
     readdir_batch = function(_, stats)
       if stats then
         local more = false
@@ -280,7 +334,6 @@ local function get_children_async(path, callback)
 end
 
 local function scan_dir_sync(context, path)
-  process_node(context, path)
   local children = get_children_sync(path)
   for _, child in ipairs(children) do
     create_node(context, child)
@@ -296,6 +349,7 @@ local function scan_dir_sync(context, path)
       end
     end
   end
+  on_directory_loaded(context, path)
 end
 
 --- async method
@@ -322,7 +376,7 @@ local function scan_dir_async(context, path)
     end
   end
 
-  process_node(context, path)
+  on_directory_loaded(context, path)
   log.debug("scan_dir_async - finish", path)
   return path
 end
@@ -399,27 +453,12 @@ local function async_scan(context, path)
         if ctx.directories_scanned == #ctx.paths_to_load then
           ctx.on_exit()
         end
-
-        --local next_path = dir_complete(ctx, current_dir)
-        --if next_path then
-        --  local success, error = pcall(read_dir, next_path)
-        --  if not success then
-        --    log.error(next_path, ": ", error)
-        --  end
-        --else
-        --  on_exit()
-        --end
       end
 
       uv.fs_readdir(dir, on_fs_readdir)
     end)
   end
 
-  --local first = table.remove(context.paths_to_load)
-  --local success, err = pcall(read_dir, first)
-  --if not success then
-  --  log.error(first, ": ", err)
-  --end
   for i = 1, context.directories_to_scan do
     read_dir(context.paths_to_load[i], context)
   end
@@ -464,7 +503,30 @@ local function sync_scan(context, path_to_scan)
       log.error("Error opening dir:", err)
     end
 
-    local next_path = dir_complete(context, path_to_scan)
+    local paths_to_load = context.paths_to_load
+    local folders = context.folders
+
+    on_directory_loaded(context, path_to_scan)
+
+    -- check to see if there are more folders to load
+    local next_path = nil
+    while #paths_to_load > 0 and not next_path do
+      next_path = table.remove(paths_to_load)
+      -- ensure that the path is still valid
+      local result = uv.fs_stat(next_path)
+      -- ensure that the result is a directory
+      if result and result.type == "directory" then
+        -- ensure that it is not already loaded
+        local existing = folders[next_path]
+        if existing and existing.loaded then
+          next_path = nil
+        end
+      else
+        -- if the path doesn't exist, skip it
+        next_path = nil
+      end
+    end
+
     if next_path then
       sync_scan(context, next_path)
     else
@@ -473,7 +535,7 @@ local function sync_scan(context, path_to_scan)
   end
 end
 
----@param state neotree.sources.filesystem.State
+---@param state neotree.sources.filesystem.StateWithTree
 ---@param parent_id string?
 ---@param path_to_reveal string?
 ---@param callback function
@@ -481,7 +543,7 @@ M.get_items_sync = function(state, parent_id, path_to_reveal, callback)
   M.get_items(state, parent_id, path_to_reveal, callback, false)
 end
 
----@param state neotree.sources.filesystem.State
+---@param state neotree.sources.filesystem.StateWithTree
 ---@param parent_id string?
 ---@param path_to_reveal string?
 ---@param callback function
@@ -613,10 +675,12 @@ end
 ---async
 ---@field paths_to_load string[]
 ---@field is_a_never_show_file fun(filename: string?):boolean
+---@field nested_worktree_roots string[] Roots of newly-discovered nested repositories found while scanning.
 
----@class neotree.sources.filesystem.State : neotree.StateWithTree, neotree.Config.Filesystem
----@field git_ignored neotree.FileItem[]
+---@class neotree.sources.filesystem.State : neotree.State, neotree.Config.Filesystem
 ---@field path string
+
+---@class neotree.sources.filesystem.StateWithTree : neotree.StateWithTree, neotree.sources.filesystem.State
 
 ---@param state neotree.sources.filesystem.State
 ---@param parent_id string?
@@ -643,6 +707,7 @@ M.get_items = function(state, parent_id, path_to_reveal, callback, async_dir_sca
   context.path_to_reveal = path_to_reveal
   context.recursive = recursive
   context.callback = callback
+  context.nested_worktree_roots = {}
   -- Create root folder
   local root = file_items.create_item(context, parent_id or state.path, "directory") --[[@as neotree.FileItem.Directory]]
   root.name = vim.fn.fnamemodify(root.path, ":~")
@@ -661,7 +726,7 @@ M.get_items = function(state, parent_id, path_to_reveal, callback, async_dir_sca
   end
 end
 
----@param state neotree.sources.filesystem.State
+---@param state neotree.sources.filesystem.StateWithTree
 ---@param parent_id string
 ---@param recursive boolean?
 M.get_dir_items_async = function(state, parent_id, recursive)
@@ -672,6 +737,7 @@ M.get_dir_items_async = function(state, parent_id, recursive)
   context.recursive = recursive
   context.callback = nil
   context.paths_to_load = {}
+  context.nested_worktree_roots = {}
 
   -- Create root folder
   local root = file_items.create_item(context, parent_id or state.path, "directory") --[[@as neotree.FileItem.Directory]]
@@ -708,10 +774,9 @@ M.get_dir_items_async = function(state, parent_id, recursive)
   end
   async.util.join(scan_tasks)
 
-  job_complete_async(context)
-
   local finalize = async.wrap(function(_context, _callback)
     vim.schedule(function()
+      job_complete(context, true)
       render_context(_context)
       _callback()
     end)
@@ -719,6 +784,7 @@ M.get_dir_items_async = function(state, parent_id, recursive)
   finalize(context)
 end
 
+---Stop watchers for the current state
 ---@param state neotree.sources.filesystem.State
 M.stop_watchers = function(state)
   if state.use_libuv_file_watcher and state.tree then
@@ -727,11 +793,17 @@ M.stop_watchers = function(state)
     local loaded_folders = renderer.select_nodes(state.tree, function(node)
       return node.type == "directory" and node.loaded
     end)
-    fs_watch.unwatch_git_index(state.path, require("neo-tree").config.git_status_async)
+
+    for worktree_root, worktree in pairs(git.worktrees) do
+      if utils.is_subpath(worktree_root, state.path) then
+        fs_watch.unwatch_folder(worktree.git_dir)
+      end
+    end
+
     for _, folder in ipairs(loaded_folders) do
       log.trace("Unwatching folder", folder.path)
       if folder.is_link then
-        fs_watch.unwatch_folder(folder.link_to)
+        fs_watch.unwatch_folder(utils.path_join(folder.path, folder.link_to))
       else
         fs_watch.unwatch_folder(folder:get_id())
       end

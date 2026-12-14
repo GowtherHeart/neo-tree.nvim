@@ -14,7 +14,8 @@ local highlights = require("neo-tree.ui.highlights")
 local utils = require("neo-tree.utils")
 local file_nesting = require("neo-tree.sources.common.file-nesting")
 local container = require("neo-tree.sources.common.container")
-local nt = require("neo-tree")
+local git = require("neo-tree.git")
+local git_parser = require("neo-tree.git.parser")
 
 ---@alias neotree.Component.Common._Key
 ---|"bufnr"
@@ -40,7 +41,9 @@ local nt = require("neo-tree")
 ---@type table<neotree.Component.Common._Key, neotree.FileRenderer>
 local M = {}
 
-local make_two_char = function(symbol)
+---@param symbol string
+---@return string left_padded_symbol
+local to2char = function(symbol)
   if vim.fn.strchars(symbol) == 1 then
     return symbol .. " "
   else
@@ -213,12 +216,12 @@ M.diagnostics = function(config, node, state)
 
   if sign.text and sign.texthl then
     return {
-      text = make_two_char(sign.text),
+      text = to2char(sign.text),
       highlight = sign.texthl,
     }
   else
     return {
-      text = severity:sub(1, 1),
+      text = to2char(severity:sub(1, 1)),
       highlight = "Diagnostic" .. severity,
     }
   end
@@ -231,107 +234,160 @@ end
 
 ---@param config neotree.Component.Common.GitStatus
 M.git_status = function(config, node, state)
-  local git_status_lookup = state.git_status_lookup
-  if config.hide_when_expanded and node.type == "directory" and node:is_expanded() then
+  local node_is_dir = node.type == "directory"
+  if node.type == "message" then
     return {}
   end
-  if not git_status_lookup then
+
+  if node_is_dir and config.hide_when_expanded and node:is_expanded() then
     return {}
   end
-  local git_status = git_status_lookup[node.path]
-  if not git_status then
-    if node.filtered_by and node.filtered_by.gitignored then
-      git_status = "!!"
-    else
-      return {}
-    end
+
+  local path = node.path
+  local worktree_root = git.find_existing_worktree(path)
+  local status, status_from_diff = git.find_existing_status_code(path, state.git_base_by_worktree)
+
+  if not status then
+    return {}
+  end
+
+  if type(status) == "table" then
+    status = status[1]
   end
 
   local symbols = config.symbols or {}
-  local change_symbol
-  local change_highlt = highlights.FILE_NAME
-  ---@type string?
-  local status_symbol = symbols.staged
-  local status_highlt = highlights.GIT_STAGED
-  if node.type == "directory" and git_status:len() == 1 then
-    status_symbol = nil
-  end
+  -- Whether the item is staged, unstaged, ignored/untracked, or from a base
+  local stage_sb
+  local stage_hl
 
-  if git_status:sub(1, 1) == " " then
-    status_symbol = symbols.unstaged
-    status_highlt = highlights.GIT_UNSTAGED
-  end
+  -- What changed are in staging/working tree respectively
+  local staged_change_sb
+  local staged_change_hl
+  local worktree_change_sb
+  local worktree_change_hl
 
-  if git_status:match("?$") then
-    status_symbol = nil
-    status_highlt = highlights.GIT_UNTRACKED
-    change_symbol = symbols.untracked
-    change_highlt = highlights.GIT_UNTRACKED
-    -- all variations of merge conflicts
-  elseif git_status == "DD" then
-    status_symbol = symbols.conflict
-    status_highlt = highlights.GIT_CONFLICT
-    change_symbol = symbols.deleted
-    change_highlt = highlights.GIT_CONFLICT
-  elseif git_status == "UU" then
-    status_symbol = symbols.conflict
-    status_highlt = highlights.GIT_CONFLICT
-    change_symbol = symbols.modified
-    change_highlt = highlights.GIT_CONFLICT
-  elseif git_status == "AA" then
-    status_symbol = symbols.conflict
-    status_highlt = highlights.GIT_CONFLICT
-    change_symbol = symbols.added
-    change_highlt = highlights.GIT_CONFLICT
-  elseif git_status:match("U") then
-    status_symbol = symbols.conflict
-    status_highlt = highlights.GIT_CONFLICT
-    if git_status:match("A") then
-      change_symbol = symbols.added
-    elseif git_status:match("D") then
-      change_symbol = symbols.deleted
-    end
-    change_highlt = highlights.GIT_CONFLICT
-    -- end merge conflict section
-  elseif git_status:match("M") then
-    change_symbol = symbols.modified
-    change_highlt = highlights.GIT_MODIFIED
-  elseif git_status:match("R") then
-    change_symbol = symbols.renamed
-    change_highlt = highlights.GIT_RENAMED
-  elseif git_status:match("[ACT]") then
-    change_symbol = symbols.added
-    change_highlt = highlights.GIT_ADDED
-  elseif git_status:match("!") then
-    status_symbol = nil
-    change_symbol = symbols.ignored
-    change_highlt = highlights.GIT_IGNORED
-  elseif git_status:match("D") then
-    change_symbol = symbols.deleted
-    change_highlt = highlights.GIT_DELETED
-  end
-
-  if change_symbol or status_symbol then
-    local components = {}
-    if type(change_symbol) == "string" and #change_symbol > 0 then
-      table.insert(components, {
-        text = make_two_char(change_symbol),
-        highlight = change_highlt,
-      })
-    end
-    if type(status_symbol) == "string" and #status_symbol > 0 then
-      table.insert(components, {
-        text = make_two_char(status_symbol),
-        highlight = status_highlt,
-      })
-    end
-    return components
-  else
+  -- https://git-scm.com/docs/git-status#_output
+  -------------------------------------------------
+  -- ?           ?    untracked
+  -- !           !    ignored
+  if status == "?" then
+    stage_sb = symbols.untracked
+    stage_hl = highlights.GIT_UNTRACKED
     return {
-      text = "[" .. git_status .. "]",
-      highlight = config.highlight or change_highlt,
+      text = to2char(stage_sb),
+      highlight = stage_hl,
     }
   end
+
+  if status == "!" then
+    stage_sb = symbols.ignored
+    stage_hl = highlights.GIT_IGNORED
+    return {
+      text = to2char(stage_sb),
+      highlight = stage_hl,
+    }
+  end
+
+  -- x == staging area status
+  -- y == working area status
+  local x, y = status:sub(1, 1), status:sub(2, 2)
+  local is_conflict = false
+  if y == "." then
+    stage_sb = symbols.staged
+    stage_hl = highlights.GIT_STAGED
+  elseif x == "." then
+    stage_sb = symbols.unstaged
+    stage_hl = highlights.GIT_UNSTAGED
+  elseif git_parser.status_code_is_conflict(x, y) then
+    is_conflict = true
+    stage_sb = symbols.conflict
+    stage_hl = highlights.GIT_CONFLICT
+  end
+
+  -- all variations of merge conflicts
+  -- ----------------------------------------------
+  -- D           D    unmerged, both deleted
+  -- A           A    unmerged, both added
+  -- U           U    unmerged, both modified
+  -- A           U    unmerged, added by us
+  -- U           D    unmerged, deleted by them
+  -- U           A    unmerged, added by them
+  -- D           U    unmerged, deleted by us
+
+  -------------------------------------------------
+  --          [AMD]   not updated
+  -- M        [ MTD]  updated in index
+  -- T        [ MTD]  type changed in index
+  -- A        [ MTD]  added to index
+  -- D                deleted from index
+  -- R        [ MTD]  renamed in index
+  -- C        [ MTD]  copied in index
+  -- [MTARC]          index and work tree matches
+  -- [ MTARC]    M    work tree changed since index
+  -- [ MTARC]    T    type changed in work tree since index
+  -- [ MTARC]    D    deleted in work tree
+  --             R    renamed in work tree
+  --             C    copied in work tree
+  if #x > 0 and x ~= "." then
+    if x == "M" or x == "U" then
+      staged_change_sb = symbols.modified
+      staged_change_hl = highlights.GIT_MODIFIED
+    elseif x == "R" then
+      staged_change_sb = symbols.renamed
+      staged_change_hl = highlights.GIT_RENAMED
+    elseif x == "D" then
+      staged_change_sb = symbols.deleted
+      staged_change_hl = highlights.GIT_DELETED
+    else
+      staged_change_sb = symbols.added
+      staged_change_hl = highlights.GIT_ADDED
+    end
+  end
+
+  if not is_conflict and #y > 0 and y ~= "." then
+    if y == "M" or y == "U" then
+      worktree_change_sb = symbols.modified
+      worktree_change_hl = highlights.GIT_MODIFIED
+    elseif y == "R" then
+      worktree_change_sb = symbols.renamed
+      worktree_change_hl = highlights.GIT_RENAMED
+    elseif y == "D" then
+      worktree_change_sb = symbols.deleted
+      worktree_change_hl = highlights.GIT_DELETED
+    else
+      worktree_change_sb = symbols.added
+      worktree_change_hl = highlights.GIT_ADDED
+    end
+  end
+
+  if not staged_change_sb and not worktree_change_sb then
+    return {
+      text = "[" .. status .. "]",
+      highlight = config.highlight or worktree_change_hl or staged_change_hl,
+    }
+  end
+
+  local components = {}
+  if staged_change_sb and #staged_change_sb > 0 then
+    components[#components + 1] = {
+      text = to2char(staged_change_sb),
+      highlight = staged_change_hl,
+    }
+  end
+  if worktree_change_sb and #worktree_change_sb > 0 then
+    components[#components + 1] = {
+      text = to2char(worktree_change_sb),
+      highlight = worktree_change_hl,
+    }
+  end
+  local display_stage_sb = #components < 2 or is_conflict
+  if display_stage_sb and stage_sb and #stage_sb > 0 then
+    components[#components + 1] = {
+      text = to2char(stage_sb),
+      highlight = stage_hl,
+    }
+  end
+  return components
 end
 
 ---@class neotree.Component.Common.FilteredBy
@@ -387,6 +443,7 @@ end
 ---@field folder_empty_open string The icon to display to represent an empty but open folder.
 ---@field folder_open string The icon to display for an open folder.
 ---@field folder_closed string The icon to display for a closed folder.
+---@field selected string The icon to display for a closed folder.
 ---@field use_filtered_colors boolean Whether to use the same highlight as filtered_by when the item is filtered.
 ---@field provider neotree.IconProvider?
 
@@ -418,6 +475,17 @@ M.icon = function(config, node, state)
     icon.highlight = filtered_by.highlight or icon.highlight --  prioritize filtered highlighting
   end
 
+  if state.selected[node.id] then
+    ---@type neotree.Render.Node[]
+    return {
+      {
+        text = config.selected or "[x]",
+        highlight = highlights.SELECTED,
+      },
+      icon,
+    }
+  end
+
   return icon
 end
 
@@ -432,7 +500,7 @@ M.modified = function(config, node, state)
 
   if buf_info and buf_info.modified then
     return {
-      text = (make_two_char(config.symbol) or "[+]"),
+      text = (to2char(config.symbol) or "[+]"),
       highlight = config.highlight or highlights.MODIFIED,
     }
   else
@@ -691,18 +759,79 @@ M.created = function(config, node, state)
   return file_time(config, node, state, "birthtime")
 end
 
+-- Compute relative path between two absolute paths
+-- Workaround for https://github.com/nvim-lua/plenary.nvim/issues/411
+local relative_path = function(from, to)
+  if utils.abspath_prefix(from) ~= utils.abspath_prefix(to) then
+    return from
+  end
+
+  local f = from
+  local t = to
+  local steps_out_count = 0
+  while f ~= t do
+    if #f > #t then
+      steps_out_count = steps_out_count + 1
+      f = utils.split_path(f)
+    elseif #f < #t then
+      t = utils.split_path(t)
+    else
+      steps_out_count = steps_out_count + 1
+      f = utils.split_path(f)
+      t = utils.split_path(t)
+    end
+  end
+
+  local common_dir = assert(f)
+  local steps_out = string.rep(".." .. utils.path_separator, steps_out_count)
+  local relpath = steps_out .. to:sub(#common_dir + 2)
+  return relpath
+end
+
+---@param node neotree.FileNode
+local get_relative_link_target = function(node, state)
+  local cwd = state.path
+  local path = node.type == "directory" and node.path or utils.split_path(node.path)
+  local target = utils.normalize_path(utils.path_join(path, node.link_to))
+
+  -- If target is inside cwd, make it relative
+  if utils.is_subpath(cwd, target) then
+    return relative_path(node.path, target)
+  end
+
+  return node.link_to
+end
+
 ---@class (exact) neotree.Component.Common.SymlinkTarget : neotree.Component
 ---@field [1] "symlink_target"?
 ---@field text_format string?
+---@field target_display "auto"|"force_relative"|"force_absolute"?
 
 ---@param config neotree.Component.Common.SymlinkTarget
-M.symlink_target = function(config, node, _)
+M.symlink_target = function(config, node, state)
   if not node.is_link then
     return {}
   end
 
+  local target_display = config.target_display or "auto"
+  local target
+
+  if target_display == "force_absolute" then
+    if utils.abspath_prefix(node.link_to) then
+      target = node.link_to
+    else
+      local parent = utils.split_path(node.path)
+      target = utils.normalize_path(utils.path_join(parent, node.link_to))
+    end
+  elseif target_display == "force_relative" then
+    target = get_relative_link_target(node, state)
+  else -- "auto"
+    -- node.link_to already comes from uv.fs_readlink() in file-items.lua
+    target = node.link_to
+  end
+
   return {
-    text = (config.text_format or "-> %s"):format(node.link_to),
+    text = (config.text_format or "-> %s"):format(target),
     highlight = config.highlight or highlights.SYMBOLIC_LINK_TARGET,
   }
 end

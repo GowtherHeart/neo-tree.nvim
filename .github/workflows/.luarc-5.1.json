@@ -4,30 +4,30 @@
     "libraryFiles": "Disable"
   },
   "runtime": {
-    "version": "LuaJIT",
+    "version": "5.1",
     "path": [
       "lua/?.lua",
-      "lua/?/init.lua",
-      "library/?.lua",
-      "library/?/init.lua"
+      "lua/?/init.lua"
     ]
   },
   "workspace": {
     "checkThirdParty": "Disable",
     "library": [
-      "$PWD/.dependencies/pack/vendor/start/plenary.nvim",
-      "$PWD/.dependencies/pack/vendor/start/nui.nvim",
-      "$PWD/.dependencies/pack/vendor/start/nvim-web-devicons",
-      "$PWD/.dependencies/pack/vendor/start/snacks.nvim",
-      "${3rd}/luassert",
-      "${3rd}/busted",
-      "${3rd}/luv",
-      "$VIMRUNTIME"
+      "$VIMRUNTIME",
+      "$PWD/.dependencies/plenary.nvim",
+      "$PWD/.dependencies/nui.nvim",
+      "$PWD/.dependencies/nvim-web-devicons",
+      "$PWD/.dependencies/image.nvim",
+      "$PWD/.dependencies/snacks.nvim",
+      "$PWD/.dependencies/nvim-window-picker",
+      "$PWD/.dependencies/nvim-treesitter"
     ],
     "ignoreDir": [
       ".dependencies",
       ".luarocks",
-      ".lua"
+      ".lua",
+      ".repro",
+      "tests"
     ]
   }
 }

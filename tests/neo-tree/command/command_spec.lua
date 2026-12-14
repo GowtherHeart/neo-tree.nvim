@@ -7,7 +7,7 @@ local run_focus_command = function(command, expected_tree_node)
   local winid = vim.api.nvim_get_current_win()
 
   vim.cmd(command)
-  u.wait_for_neo_tree({ interval = 10, timeout = 200 })
+  u.wait_for_neo_tree({ interval = 100, timeout = 500 })
   verify.window_handle_is_not(winid)
   verify.buf_name_endswith("neo-tree filesystem [1]")
   if expected_tree_node then
@@ -21,7 +21,7 @@ local run_show_command = function(command, expected_tree_node)
   local expected_num_windows = #vim.api.nvim_list_wins() + 1
 
   vim.cmd(command)
-  verify.eventually(500, function()
+  verify.eventually(function()
     if #vim.api.nvim_list_wins() ~= expected_num_windows then
       return false
     end
@@ -40,7 +40,17 @@ end
 
 local run_close_command = function(command)
   vim.cmd(command)
-  u.wait_for(function() end, { interval = 200, timeout = 200 })
+  u.wait_for(function()
+    local wins = vim.api.nvim_tabpage_list_wins(0)
+    local neotree_open = false
+    for i, winid in ipairs(wins) do
+      local buf = vim.api.nvim_win_get_buf(winid)
+      if vim.bo[buf].filetype == "neo-tree" then
+        neotree_open = true
+      end
+    end
+    return not neotree_open
+  end, { interval = 100, timeout = 500, timeout_message = "Neo-tree didn't close" })
 end
 
 describe("Command", function()
@@ -193,6 +203,37 @@ describe("Command", function()
               expected_tree_node = topfile
             end
             run_show_command(cmd, expected_tree_node)
+            return true
+          end)
+        end)
+
+        if vim.fn.has("nvim-0.10") == 1 then
+          it("`:Neotree show` should not trigger WinLeave on the current window", function()
+            local testfile = fs_tree.lookup["topfile1"].abspath
+            u.editfile(testfile)
+            local win_leave_fired = false
+            local augroup = vim.api.nvim_create_augroup("test_winleave", { clear = true })
+            vim.api.nvim_create_autocmd("WinLeave", {
+              group = augroup,
+              callback = function()
+                win_leave_fired = true
+              end,
+            })
+            run_show_command("Neotree show")
+            verify.after(500, function()
+              vim.api.nvim_del_augroup_by_id(augroup)
+              assert(not win_leave_fired, "WinLeave should not fire during action=show")
+              return true
+            end)
+          end)
+        end
+
+        it("`:Neotree show` should not prevent subsequent focus commands from working", function()
+          local testfile = fs_tree.lookup["topfile1"].abspath
+          u.editfile(testfile)
+          run_show_command("Neotree show")
+          verify.after(200, function()
+            run_focus_command("Neotree focus")
             return true
           end)
         end)

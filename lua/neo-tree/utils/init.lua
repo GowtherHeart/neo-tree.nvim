@@ -14,6 +14,31 @@ end
 
 local M = {}
 
+---The file system path separator for the current platform.
+M.is_windows = vim.fn.has("win32") == 1 or vim.fn.has("win32unix") == 1
+M.is_msys2 = M.is_windows and vim.env.MSYSTEM -- HACK
+M.is_macos = vim.fn.has("mac") == 1
+
+---For testing
+---@param windows boolean
+---@return function restorer function that returns the old opts
+M._set_is_windows = function(windows)
+  local old_opts = {
+    is_windows = M.is_windows,
+    path_separator = M.path_separator,
+    path_separator_byte = M.path_separator_byte,
+  }
+  M.is_windows = windows
+  M.path_separator = M.is_windows and "\\" or "/"
+  M.path_separator_byte = M.path_separator:byte(1, 1)
+  return function()
+    for k, v in pairs(old_opts) do
+      M[k] = v
+    end
+  end
+end
+M._set_is_windows(M.is_windows)
+
 local diag_severity_to_string = function(severity)
   if severity == vim.diagnostic.severity.ERROR then
     return "Error"
@@ -28,10 +53,7 @@ local diag_severity_to_string = function(severity)
   end
 end
 
--- Backwards compatibility
-M.pack = table.pack or function(...)
-  return { n = select("#", ...), ... }
-end
+M.pack = compat.luajit.table_pack
 
 local tracked_functions = {}
 ---@enum neotree.utils.DebounceStrategy
@@ -191,12 +213,21 @@ M.tbl_equals = function(table1, table2)
   return true
 end
 
+---@generic P : string
+---@param path P
+---@return P? path_if_executable
+M.executable = function(path)
+  return vim.fn.executable(path) == 1 and path or nil
+end
+
+---@param cmd string|string[]
+---@return boolean success
+---@return string[] result
 M.execute_command = function(cmd)
   local result = vim.fn.systemlist(cmd)
 
-  -- An empty result is ok
   if vim.v.shell_error ~= 0 or (#result > 0 and vim.startswith(result[1], "fatal:")) then
-    return false, {}
+    return false, result
   else
     return true, result
   end
@@ -461,6 +492,7 @@ local stat_providers = {
 
 ---@class neotree.utils.StatTime
 --- @field sec number
+
 ---@class neotree.utils.StatTable
 --- @field birthtime neotree.utils.StatTime
 --- @field mtime neotree.utils.StatTime
@@ -654,7 +686,7 @@ M.map = function(tbl, fn)
   return t
 end
 
----Finds an appropriate window to open a file from neo-tree
+---Finds an appropriate window to open a file from neo-tree.
 ---@param state neotree.State
 ---@param ignore_winfixbuf boolean?
 M.get_appropriate_window = function(state, ignore_winfixbuf)
@@ -737,6 +769,13 @@ M.resolve_width = function(width)
   return math.floor(width)
 end
 
+---Forces a split from Neo-tree. You must set the current window to a non-neo-tree buffer for this
+---to work.
+---@deprecated remove in v4.0, use force_new_split2 instead (takes bufnr instead of bufname).
+---@param current_position neotree.State.CurrentPosition
+---@param escaped_path string The path to open
+---@return boolean result
+---@return string? err
 M.force_new_split = function(current_position, escaped_path)
   local result, err
   local split_command = "vsplit"
@@ -761,96 +800,149 @@ M.force_new_split = function(current_position, escaped_path)
   return result, err
 end
 
----Open file in the appropriate window.
----@param state neotree.State
----@param path string The file to open
----@param open_cmd string? The vimcommand to use to open the file
----@param bufnr number|nil The buffer number to open
-M.open_file = function(state, path, open_cmd, bufnr)
-  open_cmd = open_cmd or "edit"
-  -- If the file is already open, switch to it.
-  bufnr = bufnr or M.find_buffer_by_name(path)
-  if bufnr <= 0 then
-    bufnr = nil
-  else
-    local buf_cmd_lookup =
-      { edit = "b", e = "b", split = "sb", sp = "sb", vsplit = "vert sb", vs = "vert sb" }
-    local cmd_for_buf = buf_cmd_lookup[open_cmd]
-    if cmd_for_buf then
-      open_cmd = cmd_for_buf
-    else
-      bufnr = nil
+---Forces a split from Neo-tree with the given buffer. You must set the current window to a non-neo-tree buffer for this
+---to work.
+---@param current_position neotree.State.CurrentPosition
+---@param bufnr integer
+---@return boolean result
+---@return string? err
+M.force_new_split2 = function(current_position, bufnr)
+  local result, err
+  ---@type vim.api.keyset.cmd.mods
+  local mods = { vertical = not vim.tbl_contains({ "top", "bottom" }, current_position) }
+
+  -- split away from neo-tree
+  if vim.tbl_contains({ "left", "top" }, current_position) then
+    mods.split = "belowright"
+  elseif vim.tbl_contains({ "right", "bottom" }, current_position) then
+    mods.split = "aboveleft"
+  end
+
+  local bufname = vim.api.nvim_buf_get_name(bufnr)
+  if bufname == "" then
+    -- vim's default behavior is to overwrite [No Name] buffers.
+    -- We need to split first and then open the path to workaround this behavior.
+    result, err = pcall(vim.api.nvim_cmd, {
+      cmd = "split",
+      mods = mods,
+    }, {})
+    if result then
+      vim.cmd.buffer(bufnr)
     end
-  end
-
-  if not M.truthy(path) then
-    return
-  end
-
-  local config = require("neo-tree").config
-  local relative = config.open_files_using_relative_paths
-  local escaped_path = M.escape_path_for_cmd(relative and vim.fn.fnamemodify(path, ":.") or path)
-  local bufnr_or_path = bufnr or escaped_path
-  local events = require("neo-tree.events")
-  local event_result = events.fire_event(events.FILE_OPEN_REQUESTED, {
-    state = state,
-    path = path,
-    open_cmd = open_cmd,
-    bufnr = bufnr,
-  }) or {}
-  if event_result.handled then
-    events.fire_event(events.FILE_OPENED, path)
-    return
-  end
-
-  local command = open_cmd .. " " .. bufnr_or_path
-  if config.keep_altfile then
-    -- see `:h g:netrw_altfile`
-    command = "keepalt " .. command
-  end
-
-  local result, err = true, nil
-  if state.current_position == "current" then
-    ---@diagnostic disable-next-line: param-type-mismatch
-    result, err = pcall(vim.cmd, command)
   else
-    local winid, is_neo_tree_window = M.get_appropriate_window(state)
-    vim.api.nvim_set_current_win(winid)
-    -- TODO: make this configurable, see issue #43
-    if is_neo_tree_window then
-      local width = vim.api.nvim_win_get_width(0)
-      if width == vim.o.columns then
-        -- Neo-tree must be the only window, restore it's status as a sidebar
-        width = M.get_value(state, "window.width", 40, false)
-        width = M.resolve_width(width)
-      end
-      result, err = M.force_new_split(state.current_position, escaped_path)
-      vim.api.nvim_win_set_width(winid, width)
-    else
-      ---@diagnostic disable-next-line: param-type-mismatch
-      result, err = pcall(vim.cmd, command)
-    end
+    result, err = pcall(vim.api.nvim_cmd, {
+      cmd = "sbuffer",
+      args = { tostring(bufnr) },
+      mods = mods,
+    }, {})
   end
+  return result, err
+end
 
-  if not result and string.find(err or "", "winfixbuf") and M.is_winfixbuf() then
-    local winid, is_neo_tree_window = M.get_appropriate_window(state, true)
-    -- Rescan window list to find a window that is not winfixbuf.
-    -- If found, retry executing command in that window,
-    -- otherwise, all windows are either neo-tree or winfixbuf so we make a new split.
-    if not is_neo_tree_window and not M.is_winfixbuf(winid) then
+do
+  local buf_cmd_lookup = { edit = "b", split = "sb", sp = "sb", vsplit = "vert sb", vs = "vert sb" }
+  ---Open file in the appropriate window.
+  ---@param state neotree.State
+  ---@param path string The file to open
+  ---@param open_cmd string? The vimcommand to use to open the file
+  ---@param bufnr number|nil The buffer number to open
+  M.open_file = function(state, path, open_cmd, bufnr)
+    if not M.truthy(path) then
+      return
+    end
+
+    open_cmd = open_cmd or "edit"
+    -- If the file is already open, switch to it.
+    bufnr = bufnr or M.find_buffer_by_name(path)
+
+    local events = require("neo-tree.events")
+
+    -- normalize open_cmd
+    local parsed_cmd = vim.api.nvim_parse_cmd(open_cmd, {})
+    open_cmd = assert(parsed_cmd.cmd, "could not parse open_cmd " .. open_cmd)
+    local event_result = events.fire_event(events.FILE_OPEN_REQUESTED, {
+      state = state,
+      path = path,
+      open_cmd = open_cmd,
+      bufnr = bufnr,
+    }) or {}
+
+    if event_result.handled then
+      events.fire_event(events.FILE_OPENED, path)
+      return
+    end
+
+    local config = require("neo-tree").config
+    local relative = config.open_files_using_relative_paths
+    local path_to_open = relative and vim.fn.fnamemodify(path, ":.") or path
+    if bufnr == nil or bufnr < 0 then
+      -- as mentioned in `:h open-file` (0.13 nightly only, atm), the best way to open a literal filepath and avoid
+      -- filepath escaping issues is to add the buffer first, then open the buffer by number.
+      bufnr = vim.fn.bufadd(path_to_open)
+    end
+
+    ---@return boolean result
+    ---@return string? err
+    local open_buf_by_cmd = function()
+      local open_buf_cmd = buf_cmd_lookup[open_cmd] or open_cmd
+      local parsed_buf_cmd = vim.api.nvim_parse_cmd(open_buf_cmd, {})
+      local arg1 = parsed_buf_cmd.cmd:find("buffer", 1, true) and bufnr
+        or vim.api.nvim_buf_get_name(bufnr)
+
+      local nvim_cmd_arg = vim.tbl_deep_extend("force", parsed_buf_cmd, {
+        args = { tostring(arg1) },
+        mods = {
+          keepalt = config.keep_altfile,
+          split = parsed_cmd.mods.split,
+        },
+        magic = { file = false, bar = false },
+      })
+      nvim_cmd_arg.range = nil
+      return assert(pcall(vim.api.nvim_cmd, nvim_cmd_arg, {}))
+    end
+
+    ---@type boolean, string?
+    local result, err = true, nil
+    if state.current_position ~= "current" then
+      local winid, is_neo_tree_window = M.get_appropriate_window(state)
       vim.api.nvim_set_current_win(winid)
-      ---@diagnostic disable-next-line: param-type-mismatch
-      result, err = pcall(vim.cmd, command)
+      -- TODO: make this configurable, see issue #43
+      if is_neo_tree_window then
+        local width = vim.api.nvim_win_get_width(0)
+        if width == vim.o.columns then
+          -- Neo-tree must be the only window, restore it's status as a sidebar
+          width = M.get_value(state, "window.width", 40, false)
+          width = M.resolve_width(width)
+        end
+        result, err = M.force_new_split2(state.current_position, bufnr)
+        compat.nvim_win_set_width(winid, width)
+      else
+        result, err = open_buf_by_cmd()
+      end
     else
-      result, err = M.force_new_split(state.current_position, escaped_path)
+      result, err = open_buf_by_cmd()
     end
-  end
-  if result or err == "Vim(edit):E325: ATTENTION" then
-    -- fixes #321
-    vim.bo[0].buflisted = true
-    events.fire_event(events.FILE_OPENED, path)
-  else
-    log.error("Error opening file:", err)
+
+    if not result and string.find(err or "", "winfixbuf") and M.is_winfixbuf() then
+      local winid, is_neo_tree_window = M.get_appropriate_window(state, true)
+      -- Rescan window list to find a window that is not winfixbuf.
+      -- If found, retry executing command in that window,
+      -- otherwise, all windows are either neo-tree or winfixbuf so we make a new split.
+      if is_neo_tree_window or M.is_winfixbuf(winid) then
+        result, err = M.force_new_split2(state.current_position, bufnr)
+      else
+        vim.api.nvim_set_current_win(winid)
+        result, err = open_buf_by_cmd()
+      end
+    end
+
+    if result or err == "Vim(edit):E325: ATTENTION" then
+      -- fixes #321
+      vim.bo[0].buflisted = true
+      events.fire_event(events.FILE_OPENED, path)
+    else
+      log.error("Error opening file:", err)
+    end
   end
 end
 
@@ -901,11 +993,12 @@ M.normalize_path = function(path)
   return path
 end
 
----Check if a path is a subpath of another.
+---Check if a path is a subpath of (i.e. starts with) `base`.
 ---@param base string The base path.
----@param path string The path to check is a subpath.
----@return boolean path_is_subpath True if it is a subpath, false otherwise.
-M.is_subpath = function(base, path)
+---@param path string The path that might be a subpath.
+---@param fast boolean? Whether to normalize both paths
+---@return boolean path_is_subpath True if `path` is a subpath of `base`.
+M.is_subpath = function(base, path, fast)
   if not M.truthy(base) or not M.truthy(path) then
     return false
   end
@@ -914,19 +1007,27 @@ M.is_subpath = function(base, path)
     return true
   end
 
-  base = M.normalize_path(base)
-  path = M.normalize_path(path)
-  if path:sub(1, #base) == base then
-    local base_parts = M.split(base, M.path_separator)
-    local path_parts = M.split(path, M.path_separator)
-    for i, base_part in ipairs(base_parts) do
-      if path_parts[i] ~= base_part then
-        return false
-      end
+  if not fast then
+    base = M.normalize_path(base)
+    path = M.normalize_path(path)
+    if base == path then
+      return true
     end
-    return true
   end
-  return false
+
+  if #path < #base or path:find(base, 1, true) ~= 1 then
+    return false
+  end
+
+  -- edge case: if base is only a root path, check whether the other path's prefix is the same
+  local base_prefix = M.abspath_prefix(base)
+  if base_prefix and #base_prefix >= #base then
+    local path_prefix = M.abspath_prefix(path)
+    return base_prefix == path_prefix
+  end
+
+  -- normal happy path
+  return path:byte(#base + 1, #base + 1) == M.path_separator_byte
 end
 
 ---Checks whether the parent file has the child path as a true descendant (i.e. not through a link).
@@ -1004,24 +1105,28 @@ M.fs_parent = function(path, loose)
   return (M.split_path(realpath))
 end
 
----Finds all paths that are parents of the current path, naively by removing the tail segments
+---Iterates through all paths that are parents of the current path, naively by removing the tail segments
 ---@param path string
----@return fun():string?,string?
+---@return fun():string?
 M.path_parents = function(path)
-  path = M.normalize_path(path)
-  ---@type string?
-  local parent = path
-  local tail
+  -- tends to be about 4x faster than looping through split_path results
+  local i = #path
+  local sep_byte = M.path_separator_byte
+  local prefix = M.abspath_prefix(path) or ""
   return function()
-    parent, tail = M.split_path(parent)
-    return parent, tail
+    while i >= #prefix do
+      i = i - 1
+      if path:byte(i, i) == sep_byte then
+        -- either return the prefix, or the stuff to the left of the last path separator
+        if i == #prefix then
+          return prefix
+        end
+        local parent = path:sub(1, i - 1)
+        return parent
+      end
+    end
   end
 end
-
----The file system path separator for the current platform.
-M.is_windows = vim.fn.has("win32") == 1 or vim.fn.has("win32unix") == 1
-M.is_macos = vim.fn.has("mac") == 1
-M.path_separator = M.is_windows and "\\" or "/"
 
 ---Remove the path separator from the end of a path in a cross-platform way.
 ---@param path string The path to remove the separator from.
@@ -1119,6 +1224,13 @@ M.split = function(inputString, sep)
   return fields
 end
 
+---@param s string
+---@param sep string
+M.gsplit_plain = function(s, sep)
+  ---@diagnostic disable-next-line: param-type-mismatch
+  return vim.gsplit(s, sep, compat.gsplit_plain_arg)
+end
+
 ---Split a path into a parent path and a name.
 ---This differs from python's os.path.split in that root paths (like C:\ or /) return (nil, root_path_normalized)
 ---@param path string? The path to split.
@@ -1135,21 +1247,30 @@ M.split_path = function(path)
   if prefix and vim.startswith(prefix, path) then
     return nil, path
   end
-  if path:sub(-1) == M.path_separator then
-    -- trim it off
+
+  -- this is more than just a root path
+  local sep_byte = M.path_separator_byte
+  if path:byte(-1, -1) == sep_byte then
+    -- normalizing, trim it off
     path = path:sub(1, -2)
   end
 
-  local rest_of_path = prefix and path:sub(#prefix + 1) or path
-  local rest_parts = vim.split(rest_of_path, M.path_separator, { plain = true })
-  local name = table.remove(rest_parts)
-  local parentPath = (prefix or "") .. table.concat(rest_parts, M.path_separator)
-
-  if #parentPath == 0 then
-    return prefix, name
+  local last_separator_index
+  for idx = #path, prefix and #prefix + 1 or 1, -1 do
+    if path:byte(idx, idx) == sep_byte then
+      last_separator_index = idx
+      break
+    end
   end
 
-  return parentPath, name
+  if not last_separator_index then
+    local rest = prefix and path:sub(#prefix + 1) or path
+    return prefix, rest
+  end
+
+  local parent_path = path:sub(1, last_separator_index - 1)
+  local tail = path:sub(last_separator_index + 1)
+  return parent_path, tail
 end
 
 ---Joins arbitrary number of paths together.
@@ -1180,6 +1301,9 @@ M.path_join = function(...)
   return root .. relpath
 end
 
+local forward_slash_byte = ("/"):byte(1, 1)
+local backslash_byte = ("\\"):byte(1, 1)
+
 ---@param path string Any path.
 ---@return string? prefix Nil if the path isn't absolute. Will always return it with the correct path separator appended.
 M.abspath_prefix = function(path)
@@ -1188,17 +1312,71 @@ M.abspath_prefix = function(path)
     if only_drive_letter_match then
       return only_drive_letter_match .. "\\"
     end
-    local match = path:match("^[A-Za-z]:[/\\]")
+
+    local drive_letter_match = path:match("^[A-Za-z]:[/\\]")
+    if drive_letter_match then
+      return drive_letter_match
+    end
+
+    local start_byte = path:byte(1, 1)
+    if start_byte ~= forward_slash_byte and start_byte ~= backslash_byte then
+      return nil
+    end
+    return path:match([[^\\[%.%?]\]])
+      or path:match("^//[%.%?]/")
       or path:match([[^\\]])
-      or path:match([[^\]])
       or path:match([[^//]])
+      or path:match([[^\]])
       or path:match([[^/]])
-    if match then
-      return M.windowize_path(match)
+  end
+
+  return path:sub(1, 1) == "/" and "/" or nil
+end
+
+local unc_slash_pattern = [[^//([^/]+)/([^/]+)]]
+local unc_backslash_pattern = [[^\\([^\]+)\([^\]+)]]
+---Works like python's `os.path.splitroot`. Unlike split_path or abspath_prefix, this sticks to python behavior and
+---always returns 3 strings.
+---@param path string
+---@return string drive
+---@return string root
+---@return string tail
+M.path_splitroot = function(path)
+  local drive = ""
+  local root = ""
+  local tail = path
+
+  if M.is_windows then
+    local drive_letter_match = path:match("^([A-Za-z]:)")
+    if drive_letter_match then
+      drive = drive_letter_match
+      tail = tail:sub(#drive + 1)
+    else
+      local path_xx = path:sub(1, 2)
+      if path_xx == [[\\]] or path_xx == "//" then
+        local sep = path:sub(1, 1)
+        local server, share = path:match(sep == "/" and unc_slash_pattern or unc_backslash_pattern)
+        if server and share then
+          drive = table.concat({ sep, sep, server, sep, share }, "")
+          tail = path:sub(#drive + 1)
+        end
+      end
+    end
+
+    local tail_start = tail:sub(1, 1)
+    if tail_start == "/" or tail_start == "\\" then
+      root = tail_start
+      tail = tail:sub(2)
+    end
+  else
+    local tail_start = tail:sub(1, 1)
+    if tail_start == "/" then
+      root = tail_start
+      tail = tail:sub(2)
     end
   end
 
-  return path:match("^/")
+  return drive, root, tail
 end
 
 local table_merge_internal
@@ -1243,6 +1421,10 @@ M.table_merge = function(base_table, override_table)
 end
 
 ---Evaluate the truthiness of a value, according to js/python rules.
+---Differences from Lua:
+---Strings are falsy if they are empty.
+---Numbers are falsy if 0 or below.
+---Tables are falsy if empty.
 ---@param value any
 ---@return boolean truthy
 M.truthy = function(value)
@@ -1326,8 +1508,9 @@ function M.is_hidden(path)
 end
 
 ---Returns a new list that is the result of dedeuplicating a list.
----@param list table The list to deduplicate.
----@return table table The list of unique values.
+---@generic T
+---@param list T[] The list to deduplicate.
+---@return T[] table The list of unique values.
 M.unique = function(list)
   local seen = {}
   local result = {}
@@ -1588,7 +1771,7 @@ local slice = vim.fn.exists("*slice") == 1 and vim.fn.slice
 
 -- Function below provided by @akinsho, modified by @pynappo
 -- https://github.com/nvim-neo-tree/neo-tree.nvim/pull/427#discussion_r924947766
--- TODO: maybe use vim.stf_utf* functions instead of strchars, once neovim updates enough
+-- TODO: maybe use vim.str_utf* functions instead of strchars, once neovim updates enough
 
 -- Truncate a string based on number of display columns/cells it occupies
 -- so that multibyte characters are not broken up mid-character
@@ -1619,5 +1802,99 @@ end
 
 ---@type table<integer, integer[]>
 M.prior_windows = {}
+
+---Start an async command with uv.
+---@param cmd string[]
+---@param opts uv.spawn.options? args, hide, and stdio are ignored
+---@param on_exit fun(code: integer, stdout_chunks: string[], stderr_chunks: string[])?
+---@return neotree.utils.Job?
+---@return integer|string err
+M.job = function(cmd, opts, on_exit)
+  local stdout_chunks = {}
+  local stderr_chunks = {}
+
+  local path = cmd[1]
+  local args = { unpack(cmd, 2) }
+  local completed = false
+  local exit_code
+
+  -- Track pipe reader states
+  local stdout_closed = false
+  local stderr_closed = false
+  local process_exited = false
+
+  local stdout = log.assert(uv.new_pipe(false))
+  local stderr = log.assert(uv.new_pipe(false))
+
+  local function try_finish()
+    if process_exited and stdout_closed and stderr_closed then
+      completed = true
+      if on_exit then
+        on_exit(exit_code, stdout_chunks, stderr_chunks)
+      end
+    end
+  end
+
+  ---@type uv.spawn.options
+  local spawnopts = opts or {}
+  spawnopts.args = args
+  spawnopts.hide = true
+  spawnopts.stdio = { nil, stdout, stderr }
+
+  local handle, pid_or_err = uv.spawn(path, spawnopts, function(code, _)
+    exit_code = code
+    process_exited = true
+    try_finish()
+  end)
+
+  if not handle then
+    stdout:close()
+    stderr:close()
+    return nil, pid_or_err
+  end
+
+  stdout:read_start(function(err, data)
+    if err then
+      log.error(err)
+    elseif type(data) == "string" then
+      stdout_chunks[#stdout_chunks + 1] = data
+      return
+    else
+      stdout:close()
+      stdout_closed = true
+      try_finish()
+    end
+  end)
+
+  stderr:read_start(function(err, data)
+    if err then
+      log.error(err)
+    elseif type(data) == "string" then
+      stderr_chunks[#stderr_chunks + 1] = data
+    else
+      stderr:close()
+      stderr_closed = true
+      try_finish()
+    end
+  end)
+
+  ---@class neotree.utils.Job
+  local job = {
+    handle = handle,
+    pid = pid_or_err,
+    ---@param timeout_ms integer? Defaults to math.huge
+    wait = function(timeout_ms)
+      vim.wait(timeout_ms or math.huge, function()
+        return completed
+      end)
+      return {
+        code = exit_code,
+        stdout = stdout_chunks,
+        stderr = stderr_chunks,
+      }
+    end,
+  }
+  return job, pid_or_err
+end
 
 return M

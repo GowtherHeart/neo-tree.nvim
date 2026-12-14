@@ -5,15 +5,18 @@ local git = require("neo-tree.git")
 
 local M = {}
 
----Get a table of all open buffers, along with all parent paths of those buffers.
+---Get a table of all git statuses in the current repo, along with all parent paths.
 ---The paths are the keys of the table, and all the values are 'true'.
----@param state neotree.StateWithTree
+---@param state neotree.State
 M.get_git_status = function(state)
   if state.loading then
     return
   end
   state.loading = true
-  local status_lookup, project_root = git.status(state.git_base, true, state.path)
+  local status_lookup, project_root, status_lookup_over_base =
+    git.status(state.path, state.git_base_by_worktree, false, {
+      untracked_files = "all",
+    })
   state.path = project_root or state.path or vim.fn.getcwd()
   local context = file_items.create_context()
   context.state = state
@@ -24,19 +27,34 @@ M.get_git_status = function(state)
   root.search_pattern = state.search_pattern
   context.folders[root.path] = root
 
-  for path, status in pairs(status_lookup) do
-    local success, item = pcall(file_items.create_item, context, path, "file") --[[@as neotree.FileItem.File]]
-    if success then
-      item.status = status
-      item.extra = {
-        git_status = status,
-      }
-    else
-      log.error("Error creating item for " .. path .. ": " .. item)
+  local status_lookups = {}
+  if status_lookup then
+    status_lookups[#status_lookups + 1] = status_lookup
+  end
+  if status_lookup_over_base then
+    status_lookups[#status_lookups + 1] = status_lookup_over_base
+  end
+  for i, sl in ipairs(status_lookups) do
+    for path, status in pairs(sl) do
+      ---@type string
+      local normalized_status
+      if type(status) ~= "table" and status ~= "!" then
+        local success, item = pcall(file_items.create_item, context, path)
+        if not success then
+          log.error("Error creating git_status item for " .. path .. ": " .. item)
+        else
+          if item.type == "unknown" then
+            item.type = "file"
+          end
+          item.status = normalized_status
+          item.extra = {
+            git_status = status,
+          }
+        end
+      end
     end
   end
 
-  state.git_status_lookup = status_lookup
   state.default_expanded_nodes = {}
   for id, _ in pairs(context.folders) do
     table.insert(state.default_expanded_nodes, id)

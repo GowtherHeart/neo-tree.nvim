@@ -39,6 +39,14 @@ M.hijack = function()
   utils.debounce("hijack_netrw_" .. dir_window, function()
     local manager = require("neo-tree.sources.manager")
     local log = require("neo-tree.log")
+    -- The hijack may have been triggered by a BufEnter that fired in a transient
+    -- window that no longer exists (this can happen during `:e <dir>` when the
+    -- startup buffer is a directory). Skip in that case so we don't create an
+    -- orphan state for a dead window.
+    if not vim.api.nvim_win_is_valid(dir_window) then
+      log.debug("hijack_netrw: dir_window", dir_window, "is no longer valid, skipping")
+      return
+    end
     -- We will want to replace the "directory" buffer with either the "alternate"
     -- buffer or a new blank one.
     local replacement_buffer = vim.fn.bufnr("#")
@@ -78,19 +86,19 @@ M.hijack = function()
       end
     end)
 
-    ---@type neotree.sources.filesystem.State
+    ---@type neotree.sources.filesystem.StateWithTree
     local state
     if should_open_current and not is_currently_neo_tree then
       log.debug("hijack_netrw: opening current")
-      state = manager.get_state("filesystem", nil, dir_window) --[[@as neotree.sources.filesystem.State]]
+      state = manager.get_state("filesystem", nil, dir_window) --[[@as neotree.sources.filesystem.StateWithTree]]
       state.current_position = "current"
     elseif is_currently_neo_tree then
       log.debug("hijack_netrw: opening in existing Neo-tree")
-      state = manager.get_state("filesystem") --[[@as neotree.sources.filesystem.State]]
+      state = manager.get_state("filesystem") --[[@as neotree.sources.filesystem.StateWithTree]]
     else
       log.debug("hijack_netrw: opening default")
       manager.close_all_except("filesystem")
-      state = manager.get_state("filesystem") --[[@as neotree.sources.filesystem.State]]
+      state = manager.get_state("filesystem") --[[@as neotree.sources.filesystem.StateWithTree]]
     end
 
     require("neo-tree.sources.filesystem")._navigate_internal(state, path_to_hijack, nil, cleanup)

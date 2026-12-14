@@ -6,16 +6,20 @@ local events = require("neo-tree.events")
 local inputs = require("neo-tree.ui.inputs")
 local popups = require("neo-tree.ui.popups")
 local log = require("neo-tree.log")
+local compat = require("neo-tree.utils._compat")
 local help = require("neo-tree.sources.common.help")
 local Preview = require("neo-tree.sources.common.preview")
 local async = require("plenary.async")
+local git = require("neo-tree.git")
 local node_expander = require("neo-tree.sources.common.node_expander")
 
 ---@alias neotree.TreeCommandNormal fun(state: neotree.StateWithTree, ...: any)
+
 ---@alias neotree.TreeCommandVisual fun(state: neotree.StateWithTree, selected_nodes: NuiTree.Node[], ...: any)
+
 ---@alias neotree.TreeCommand neotree.TreeCommandNormal|neotree.TreeCommandVisual
 
----Gets the node parent folder
+---Gets the node under the cursor node's parent
 ---@param state neotree.StateWithTree
 ---@return NuiTree.Node? node
 local function get_folder_node(state)
@@ -52,18 +56,17 @@ local function get_folder_node(state)
   end
 end
 
----The using_root_directory is used to decide what part of the filename to show
--- the user when asking for a new filename to e.g. create, copy to or move to.
+---What part of the filepath to show when asking the user for a filepath to e.g. create or copy/move to.
 ---@param state neotree.StateWithTree
 ---@return string root_path The root path from which the relative source path should be taken
-local function get_using_root_directory(state)
-  -- default to showing only the basename of the path
-  local using_root_directory = get_folder_node(state):get_id()
+local function get_input_root(state)
+  -- default to showing only the folder portion of the path
+  local rootdir = get_folder_node(state):get_id()
   local show_path = state.config.show_path
   if show_path == "absolute" then
-    using_root_directory = ""
+    rootdir = ""
   elseif show_path == "relative" then
-    using_root_directory = state.path
+    rootdir = state.path
   elseif show_path ~= nil and show_path ~= "none" then
     log.warn(
       'A neo-tree mapping was setup with a config.show_path option with invalid value: "'
@@ -73,7 +76,7 @@ local function get_using_root_directory(state)
   end
   ---TODO
   ---@diagnostic disable-next-line: return-type-mismatch
-  return using_root_directory
+  return rootdir
 end
 
 ---@class neotree.sources.Common.Commands
@@ -104,8 +107,7 @@ M.add = function(state, callback)
     return
   end
   local in_directory = node:get_id()
-  local using_root_directory = get_using_root_directory(state)
-  fs_actions.create_node(in_directory, callback, using_root_directory)
+  fs_actions.create_node(in_directory, callback, get_input_root(state))
 end
 
 ---Add a new file or dir at the current node
@@ -116,8 +118,7 @@ M.add_directory = function(state, callback)
     return
   end
   local in_directory = node:get_id()
-  local using_root_directory = get_using_root_directory(state)
-  fs_actions.create_directory(in_directory, callback, using_root_directory)
+  fs_actions.create_directory(in_directory, callback, get_input_root(state))
 end
 
 ---Expand all nodes
@@ -217,7 +218,7 @@ M.toggle_auto_expand_width = function(state)
     if (state.window.last_user_width or width) >= vim.api.nvim_win_get_width(0) then
       state.window.last_user_width = width
     end
-    vim.api.nvim_win_set_width(0, state.window.last_user_width)
+    compat.nvim_win_set_width(0, state.window.last_user_width)
     state.win_width = state.window.last_user_width
     state.longest_width_exact = 0
     log.trace("Collapse auto_expand_width.")
@@ -311,8 +312,42 @@ M.git_add_file = function(state)
     return
   end
   local path = node:get_id()
-  local cmd = { "git", "add", path }
-  vim.fn.system(cmd)
+  utils.execute_command({ "git", "add", "--", path })
+  events.fire_event(events.GIT_EVENT)
+end
+
+M.git_unstage_file = function(state)
+  local node = assert(state.tree:get_node())
+  if node.type == "message" then
+    return
+  end
+  local path = node:get_id()
+  utils.execute_command({ "git", "reset", "--", path })
+  events.fire_event(events.GIT_EVENT)
+end
+
+M.git_toggle_file_stage = function(state)
+  local node = assert(state.tree:get_node())
+  if node.type == "message" then
+    return
+  end
+  local path = node:get_id()
+  local status = git.find_existing_status_code(path)
+
+  if not status then
+    return
+  end
+
+  if type(status) == "table" then
+    status = status[1]
+  end
+
+  local worktree_status = status:sub(2, 2)
+  if worktree_status ~= "." then
+    utils.execute_command({ "git", "add", "--", path })
+  else
+    utils.execute_command({ "git", "reset", "--", path })
+  end
   events.fire_event(events.GIT_EVENT)
 end
 
@@ -362,25 +397,26 @@ M.git_commit_and_push = function(state)
   M.git_commit(state, true)
 end
 
-M.git_push = function(state)
-  inputs.confirm("Are you sure you want to push your changes?", function(yes)
-    if yes then
-      local result = vim.fn.systemlist({ "git", "push" })
-      events.fire_event(events.GIT_EVENT)
-      popups.alert("git push", result)
+M.git_pull = function(state)
+  inputs.confirm("Run a git pull?", function(yes)
+    if not yes then
+      return
     end
+    local result = vim.fn.systemlist({ "git", "pull" })
+    events.fire_event(events.GIT_EVENT)
+    popups.alert("git pull", result)
   end)
 end
 
-M.git_unstage_file = function(state)
-  local node = assert(state.tree:get_node())
-  if node.type == "message" then
-    return
-  end
-  local path = node:get_id()
-  local cmd = { "git", "reset", "--", path }
-  vim.fn.system(cmd)
-  events.fire_event(events.GIT_EVENT)
+M.git_push = function(state)
+  inputs.confirm("Are you sure you want to push your changes?", function(yes)
+    if not yes then
+      return
+    end
+    local result = vim.fn.systemlist({ "git", "push" })
+    events.fire_event(events.GIT_EVENT)
+    popups.alert("git push", result)
+  end)
 end
 
 M.git_undo_last_commit = function(state)
@@ -531,17 +567,12 @@ M.order_by_git_status = function(state)
   set_sort(state, "Git Status")
 
   state.sort_field_provider = function(node)
-    local git_status_lookup = state.git_status_lookup or {}
-    local git_status = git_status_lookup[node.path]
-    if git_status then
-      return git_status
-    end
-
-    if node.filtered_by and node.filtered_by.gitignored then
-      return "!!"
-    else
+    local status_code = git.find_existing_status_code(node.path)
+    if not status_code then
       return ""
     end
+
+    return type(status_code) == "table" and status_code[1] or status_code
   end
 
   require("neo-tree.sources.manager").refresh(state.name)
@@ -576,15 +607,27 @@ M.show_file_details = function(state)
   if node.type == "message" then
     return
   end
+  ---@cast node neotree.FileNode
   local stat = utils.get_stat(node)
   local left = {}
   local right = {}
   table.insert(left, "Name")
   table.insert(right, node.name)
   table.insert(left, "Path")
-  table.insert(right, node:get_id())
-  table.insert(left, "Type")
-  table.insert(right, node.type)
+  table.insert(right, node.path)
+  if node.link_to then
+    table.insert(left, "Type")
+    table.insert(right, "link")
+    table.insert(left, "Target path")
+    table.insert(right, node.link_to)
+    if node.type ~= "link" then
+      table.insert(left, "Target type")
+      table.insert(right, node.type)
+    end
+  else
+    table.insert(left, "Type")
+    table.insert(right, node.type)
+  end
   if stat.size then
     table.insert(left, "Size")
     table.insert(right, utils.human_size(stat.size))
@@ -596,13 +639,91 @@ M.show_file_details = function(state)
     table.insert(right, utils.date(modified_format, stat.mtime.sec))
   end
 
+  local status_code = git.find_existing_status_code(node.path)
+  if status_code then
+    table.insert(left, "Git code")
+    table.insert(right, type(status_code) == "table" and status_code[1] or status_code)
+  end
+
   local lines = {}
+  local left_width = 0
   for i, v in ipairs(left) do
-    local line = string.format("%9s: %s", v, right[i])
+    left_width = math.max(#v, left_width)
+  end
+  local line_format = "%" .. (left_width + 1) .. "s: %s"
+  for i, v in ipairs(left) do
+    local line = string.format(line_format, v, right[i])
     table.insert(lines, line)
   end
 
   popups.alert("File Details", lines)
+end
+
+local save_previous_selection_to_undo = function(state)
+  local copy = vim.deepcopy(state.selected)
+  state.undostack[#state.undostack + 1] = function()
+    state.selected = copy
+    local count = 0
+    for id in pairs(state.selected) do
+      if state.tree:get_node(id) then
+        count = count + 1
+      end
+    end
+    log.at.info.format("Restored selection of %s nodes", count)
+    renderer.redraw(state)
+  end
+end
+
+---@param state neotree.StateWithTree
+M.select = function(state)
+  save_previous_selection_to_undo(state)
+  local node = assert(state.tree:get_node())
+  state.selected[node.id] = not state.selected[node.id] or nil
+  renderer.redraw(state)
+end
+
+---@type neotree.TreeCommandVisual
+M.select_visual = function(state, selected_nodes)
+  save_previous_selection_to_undo(state)
+  local all_are_selected = true
+  for _, node in ipairs(selected_nodes) do
+    if not state.selected[node.id] then
+      all_are_selected = false
+      break
+    end
+  end
+
+  local selected = not all_are_selected or nil
+  for _, node in ipairs(selected_nodes) do
+    state.selected[node.id] = selected
+  end
+  renderer.redraw(state)
+end
+
+M.clear_selection = function(state)
+  save_previous_selection_to_undo(state)
+  state.selected = {}
+  log.info("Cleared selection")
+  renderer.redraw(state)
+end
+
+---@type neotree.TreeCommandVisual
+M.invert_selection = function(state)
+  save_previous_selection_to_undo(state)
+
+  for _, node in ipairs(renderer.get_all_visible_nodes(state.tree)) do
+    state.selected[node.id] = not state.selected[node.id] or nil
+  end
+  renderer.redraw(state)
+end
+
+---@type neotree.TreeCommandVisual
+M.invert_selection_visual = function(state, selected_nodes)
+  save_previous_selection_to_undo(state)
+  for _, node in ipairs(selected_nodes) do
+    state.selected[node.id] = not state.selected[node.id] or nil
+  end
+  renderer.redraw(state)
 end
 
 ---Pastes all items from the clipboard to the current directory.
@@ -639,13 +760,17 @@ M.paste_from_clipboard = function(state, callback)
       fs_actions.copy_node(
         item.node.path,
         folder .. utils.path_separator .. item.node.name,
-        paste_complete
+        paste_complete,
+        folder
       )
     elseif item.action == "cut" then
+      -- unselect the file.
+      state.selected[item.node.id] = nil
       fs_actions.move_node(
         item.node.path,
         folder .. utils.path_separator .. item.node.name,
-        paste_complete
+        paste_complete,
+        folder
       )
     end
   end
@@ -672,8 +797,7 @@ M.copy = function(state, callback)
   if node.type == "message" then
     return
   end
-  local using_root_directory = get_using_root_directory(state)
-  fs_actions.copy_node(node.path, nil, callback, using_root_directory)
+  fs_actions.copy_node(node.path, nil, callback, get_input_root(state))
 end
 
 ---Moves a node to a new location, using typed input.
@@ -683,10 +807,41 @@ M.move = function(state, callback)
   if node.type == "message" then
     return
   end
-  local using_root_directory = get_using_root_directory(state)
-  fs_actions.move_node(node.path, nil, callback, using_root_directory)
+  fs_actions.move_node(node.path, nil, callback, get_input_root(state))
 end
 
+---combines provided functions into a single function that calls all the given functions with the args from the returned
+---function
+---@param ... function
+local fn_chain = function(...)
+  local fns = {}
+  for i = 1, select("#", ...) do
+    local fn = select(i, ...)
+    if fn then
+      fns[#fns + 1] = fn
+    end
+  end
+  return function(...)
+    for _, fn in ipairs(fns) do
+      fn(...)
+    end
+  end
+end
+
+---@param state neotree.State
+---@return function
+local unselect_deleted_files_hook = function(state)
+  return function()
+    local uv = vim.uv or vim.loop
+    for id in pairs(state.selected) do
+      local file_exists = uv.fs_lstat(id)
+      if not file_exists then
+        -- was probably deleted.
+        state.selected[id] = nil
+      end
+    end
+  end
+end
 M.delete = function(state, callback)
   local node = assert(state.tree:get_node())
   if node.type ~= "file" and node.type ~= "directory" then
@@ -701,10 +856,12 @@ M.delete = function(state, callback)
     )
     return
   end
+
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
   fs_actions.delete_node(node.path, callback)
 end
 
----@param callback function
+---@param callback fun(path: string)
 ---@type neotree.TreeCommandVisual
 M.delete_visual = function(state, selected_nodes, callback)
   local paths_to_delete = {}
@@ -722,7 +879,99 @@ M.delete_visual = function(state, selected_nodes, callback)
       table.insert(paths_to_delete, node_to_delete.path)
     end
   end
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
   fs_actions.delete_nodes(paths_to_delete, callback)
+end
+
+---@param callback fun(path: string)
+M.trash = function(state, callback)
+  local node = assert(state.tree:get_node())
+  if node.type ~= "file" and node.type ~= "directory" then
+    log.warn("The `trash` command can only be used on files and directories")
+    return
+  end
+  if node:get_depth() == 1 then
+    log.error(
+      "Will not trash root node "
+        .. node.path
+        .. ", please back out of the current directory if you want to trash the root node."
+    )
+    return
+  end
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
+  fs_actions.trash_node(node.path, callback, state)
+end
+
+---@param callback fun(paths: string[])
+---@type neotree.TreeCommandVisual
+M.trash_visual = function(state, selected_nodes, callback)
+  local paths_to_trash = {}
+  for _, node_to_trash in pairs(selected_nodes) do
+    if node_to_trash:get_depth() == 1 then
+      log.error(
+        "Will not trash root node "
+          .. node_to_trash.path
+          .. ", please back out of the current directory if you want to trash the root node."
+      )
+      return
+    end
+
+    if node_to_trash.type == "file" or node_to_trash.type == "directory" then
+      table.insert(paths_to_trash, node_to_trash.path)
+    end
+  end
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
+  fs_actions.trash_nodes(paths_to_trash, callback, state)
+end
+
+M.restore_from_trash = function(state, callback)
+  local node = assert(state.tree:get_node())
+  if node.type ~= "file" and node.type ~= "directory" then
+    log.warn("The `restore_from_trash` command can only be used on files and directories")
+    return
+  end
+  if node:get_depth() == 1 then
+    log.error(
+      "Will not restore root node "
+        .. node.path
+        .. ", please back out of the current directory if you want to restore the root node."
+    )
+    return
+  end
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
+  fs_actions.restore_node_from_trash(node.path, callback)
+end
+
+---@param callback fun(paths: string[])
+---@type neotree.TreeCommandVisual
+M.restore_from_trash_visual = function(state, selected_nodes, callback)
+  local paths_to_restore = {}
+  for _, node_to_restore in pairs(selected_nodes) do
+    if node_to_restore:get_depth() == 1 then
+      log.error(
+        "Will not restore root node "
+          .. node_to_restore.path
+          .. ", please back out of the current directory if you want to restore the root node."
+      )
+      return
+    end
+
+    if node_to_restore.type == "file" or node_to_restore.type == "directory" then
+      table.insert(paths_to_restore, node_to_restore.path)
+    end
+  end
+  callback = fn_chain(unselect_deleted_files_hook(state), callback)
+  fs_actions.restore_nodes_from_trash(paths_to_restore, callback)
+end
+
+---@param state neotree.State
+M.undo = function(state)
+  local undoer = table.remove(state.undostack)
+  if not undoer then
+    log.error("Can't undo, undostack is empty")
+    return
+  end
+  undoer()
 end
 
 M.preview = function(state)
@@ -763,9 +1012,10 @@ M.focus_preview = function(state)
 end
 
 ---Expands or collapses the current node.
-M.toggle_node = function(state, toggle_directory)
+---@param toggle_directory fun(node: NuiTree.Node)?
+M.toggle_node = function(state, toggle_directory, node)
   local tree = state.tree
-  local node = assert(tree:get_node())
+  node = node or assert(tree:get_node())
   if not utils.is_expandable(node) then
     return
   end
@@ -794,38 +1044,15 @@ M.toggle_directory = function(state, toggle_directory)
   M.toggle_node(state, toggle_directory)
 end
 
----Open file or expandable node
+---Open node under cursor
 ---@param open_cmd string The vim command to use to open the file
----@param toggle_directory function The function to call to toggle a directory
----open/closed
+---@param toggle_directory function The function to call to toggle a directory open/closed
 local open_with_cmd = function(state, open_cmd, toggle_directory, open_file)
   local tree = state.tree
   local success, node = pcall(tree.get_node, tree)
   if not (success and node) then
     log.debug("Could not get node.")
     return
-  end
-
-  local function open()
-    M.revert_preview()
-    local path = node.path or node:get_id()
-    local bufnr = node.extra and node.extra.bufnr
-    if node.type == "terminal" then
-      path = node:get_id()
-    end
-    if type(open_file) == "function" then
-      open_file(state, path, open_cmd, bufnr)
-    else
-      utils.open_file(state, path, open_cmd, bufnr)
-    end
-    local extra = node.extra or {}
-    local pos = extra.position or extra.end_position
-    if pos ~= nil then
-      vim.api.nvim_win_set_cursor(0, { (pos[1] or 0) + 1, pos[2] or 0 })
-      vim.api.nvim_win_call(0, function()
-        vim.cmd("normal! zvzz") -- expand folds and center cursor
-      end)
-    end
   end
 
   local config = state.config or {}
@@ -836,9 +1063,25 @@ local open_with_cmd = function(state, open_cmd, toggle_directory, open_file)
 
   local should_expand_file = config.expand_nested_files and not node:is_expanded()
   if utils.is_expandable(node) and (node.type ~= "file" or should_expand_file) then
-    M.toggle_node(state, toggle_directory)
-  else
-    open()
+    M.toggle_node(state, toggle_directory, node)
+    return
+  end
+
+  M.revert_preview()
+  local path = node.path or node:get_id()
+  local bufnr = node.extra and node.extra.bufnr
+  if node.type == "terminal" then
+    path = node:get_id()
+  end
+  open_file = type(open_file) == "function" and open_file or utils.open_file
+  open_file(state, path, open_cmd, bufnr)
+  local extra = node.extra or {}
+  local pos = extra.position or extra.end_position
+  if pos ~= nil then
+    vim.api.nvim_win_set_cursor(0, { (pos[1] or 0) + 1, pos[2] or 0 })
+    vim.api.nvim_win_call(0, function()
+      vim.cmd("normal! zvzz") -- expand folds and center cursor
+    end)
   end
 end
 
@@ -928,7 +1171,6 @@ local use_window_picker = function(state, path, cmd)
     )
     return
   end
-  local events = require("neo-tree.events")
   local event_result = events.fire_event(events.FILE_OPEN_REQUESTED, {
     state = state,
     path = path,
@@ -938,7 +1180,7 @@ local use_window_picker = function(state, path, cmd)
     events.fire_event(events.FILE_OPENED, path)
     return
   end
-  local picked_window_id = picker.pick_window()
+  local picked_window_id = picker.pick_window({})
   if picked_window_id then
     vim.api.nvim_set_current_win(picked_window_id)
     ---@diagnostic disable-next-line: param-type-mismatch
@@ -966,6 +1208,98 @@ end
 ---Marks potential windows with letters and will open the give node in a vertical split next to the picked window.
 M.vsplit_with_window_picker = function(state, toggle_directory)
   open_with_cmd(state, "vsplit", toggle_directory, use_window_picker)
+end
+
+-- Jump to any node by two characters.
+---@param state neotree.sources.filesystem.StateWithTree
+M.quick_jump = function(state, toggle_directory)
+  local nodes = renderer.get_all_visible_nodes(state.tree)
+  local quick_jump_utils = require("neo-tree.sources.common.utils.quick-jump")
+
+  local jump_labels = state.config.jump_labels
+  local node2key = quick_jump_utils.assign_hotkeys(nodes, jump_labels)
+  local is_document_symbols = state.name == "document_symbols"
+  local icon = is_document_symbols and state.components.kind_icon or state.components.icon
+
+  -- Recover all icons.
+  local recover = function()
+    if is_document_symbols then
+      state.components.kind_icon = icon
+    else
+      state.components.icon = icon
+    end
+    renderer.redraw(state)
+  end
+
+  -- render hotkeys
+  local icon_from_map = function(map)
+    return function(config, n, s)
+      local key = map[n]
+      if key ~= nil then
+        return {
+          text = key,
+          highlight = "NeoTreeFileIcon",
+        }
+      end
+      return icon(config, n, s)
+    end
+  end
+
+  local redraw_jump_icons = function()
+    if is_document_symbols then
+      ---@diagnostic disable-next-line: assign-type-mismatch
+      state.components.kind_icon = icon_from_map(node2key)
+    else
+      ---@diagnostic disable-next-line: assign-type-mismatch
+      state.components.icon = icon_from_map(node2key)
+    end
+    renderer.redraw(state)
+    vim.cmd("redraw")
+  end
+
+  redraw_jump_icons()
+
+  local depth = 1
+  while true do
+    local ok, key = pcall(vim.fn.getchar)
+    if not ok or type(key) ~= "number" then
+      break
+    end
+
+    local ch = vim.fn.nr2char(key)
+    if not ch:match("[A-Za-z]") then
+      break
+    end
+
+    local candidate = quick_jump_utils.get_candidate(node2key, ch, depth)
+    local n = vim.tbl_count(candidate)
+    if n == 0 then
+      log.info("Exiting jump mode as no candidates were found for the given key")
+      break
+    end
+
+    if n > 1 or depth == 1 then
+      node2key = candidate
+      depth = depth + 1
+      redraw_jump_icons()
+    else
+      local target_node = assert(next(candidate), "expected 1 candidate but got none")
+
+      assert(
+        renderer.focus_node(state, target_node:get_id()),
+        ("Could not focus node %s for quick_jump"):format(target_node.id)
+      )
+      local on_jump = state.config.on_jump
+      if type(on_jump) == "function" then
+        on_jump(state, target_node)
+      elseif on_jump == "open_or_toggle" then
+        open_with_cmd(state, "e", toggle_directory)
+      end
+      break
+    end
+  end
+
+  recover()
 end
 
 M.show_help = function(state)

@@ -1,9 +1,12 @@
 local compat = {}
+local api = vim.api
 local uv = vim.uv or vim.loop
 ---@return boolean
 compat.noref = function()
   return vim.fn.has("nvim-0.10") == 1 and true or {} --[[@as boolean]]
 end
+
+compat.gsplit_plain_arg = vim.fn.has("nvim-0.9") == 1 and { plain = true } or true
 
 ---source: https://github.com/Validark/Lua-table-functions/blob/master/table.lua
 ---Moves elements [f, e] from array a1 into a2 starting at index t
@@ -18,17 +21,18 @@ end
 ---@returns a2
 local table_move = function(a1, f, e, t, a2)
   a2 = a2 or a1
-  t = t + e
 
-  for i = e, f, -1 do
-    t = t - 1
+  for i = f, e do
+    t = t + 1
     a2[t] = a1[i]
   end
 
   return a2
 end
----source:
-compat.table_move = table.move or table_move
+
+compat.luajit = {}
+---@diagnostic disable-next-line: deprecated
+compat.luajit.table_move = table.move or table_move
 
 ---@vararg any
 local table_pack = function(...)
@@ -38,7 +42,11 @@ local table_pack = function(...)
   t.n = #t
   return t
 end
-compat.table_pack = table.pack or table_pack
+
+---@diagnostic disable-next-line: deprecated
+compat.luajit.table_pack = table.pack or function(...)
+  return { n = select("#", ...), ... }
+end
 
 --- Split a Windows path into a prefix and a body, such that the body can be processed like a POSIX
 --- path. The path must use forward slashes as path separator.
@@ -152,11 +160,13 @@ local path_segment_ends = { "/", "\\", "" }
 local function path_segment_ends_at(path, i)
   return vim.tbl_contains(path_segment_ends, path:sub(i, i))
 end
---- A modified vim.fs.normalize from neovim 0.11, with proper home expansion
+
+---@param path string
+--- A modified vim.fs.normalize from Neovim 0.11, with proper home expansion and env expansion disabled by default
 function compat.fs_normalize(path, opts)
   opts = opts or {}
 
-  local win = opts.win == nil and require("neo-tree.utils").is_windows or not not opts.win
+  local win = not not opts.win
   local os_sep = win and "\\" or "/"
 
   -- Empty path is already normalized
@@ -178,8 +188,8 @@ function compat.fs_normalize(path, opts)
   end
 
   -- Expand environment variables if `opts.expand_env` isn't `false`
-  if opts.expand_env == nil or opts.expand_env then
-    path = path:gsub("%$([%w_]+)", uv.os_getenv) --- @type string
+  if opts.expand_env then
+    path = path:gsub("%$([%w_]+)", os.getenv) --- @type string
   end
 
   if win then
@@ -225,6 +235,65 @@ function compat.fs_normalize(path, opts)
   end
 
   return path
+end
+
+---Backported since older vim.wo doesn't allow window-buffer-local options
+local function new_win_opt_accessor(winid, bufnr)
+  -- TODO(lewis6991): allow passing both buf and win to nvim_get_option_value
+  if bufnr ~= nil and bufnr ~= 0 then
+    error("only bufnr=0 is supported")
+  end
+
+  return setmetatable({}, {
+    __index = function(_, k)
+      if bufnr == nil and type(k) == "number" then
+        if winid == nil then
+          return new_win_opt_accessor(k)
+        else
+          return new_win_opt_accessor(winid, k)
+        end
+      end
+
+      return api.nvim_get_option_value(k, {
+        scope = bufnr and "local" or nil,
+        win = winid or 0,
+      })
+    end,
+
+    __newindex = function(_, k, v)
+      return api.nvim_set_option_value(k, v, {
+        scope = bufnr and "local" or nil,
+        win = winid or 0,
+      })
+    end,
+  })
+end
+
+---@type vim.wo
+compat.wo = new_win_opt_accessor()
+
+---Wrapper for nvim_win_set_width that uses nvim_win_resize on Neovim 0.13+
+---@param win integer Window ID, or 0 for current window
+---@param width integer New width in columns
+function compat.nvim_win_set_width(win, width)
+  if vim.fn.has("nvim-0.13") == 1 then
+    vim.api.nvim_win_resize(win, width, -1, { anchor = "left" })
+  else
+    ---@diagnostic disable-next-line: deprecated
+    vim.api.nvim_win_set_width(win, width)
+  end
+end
+
+---Wrapper for nvim_win_set_height that uses nvim_win_resize on Neovim 0.13+
+---@param win integer Window ID, or 0 for current window
+---@param height integer New height in columns
+function compat.nvim_win_set_height(win, height)
+  if vim.fn.has("nvim-0.13") == 1 then
+    vim.api.nvim_win_resize(win, -1, height, { anchor = "top" })
+  else
+    ---@diagnostic disable-next-line: deprecated
+    vim.api.nvim_win_set_height(win, height)
+  end
 end
 
 return compat

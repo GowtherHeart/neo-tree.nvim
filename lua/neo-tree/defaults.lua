@@ -31,6 +31,10 @@ local config = {
     max_lines = 10000, -- How many lines of git status results to process. Anything after this will be dropped.
                        -- Anything before this will be used. The last items to be processed are the untracked files.
   },
+  git_status_scope_to_path = false, -- Scope git status to the displayed path instead of the entire worktree root.
+                                    -- Improves performance in monorepos where the worktree root is far above the
+                                    -- directory being browsed. When enabled, `git status` receives a `-- <path>`
+                                    -- pathspec limiting it to the current neo-tree root directory.
   hide_root_node = false, -- Hide the root node.
   retain_hidden_root_indent = false, -- IF the root node is hidden, keep the indentation anyhow.
                                      -- This is needed if you use expanders because they render in the indent.
@@ -60,6 +64,9 @@ local config = {
   sort_function = nil , -- uses a custom function for sorting files and directories in the tree
   use_popups_for_input = true, -- If false, inputs will use vim.ui.input() instead of custom floats.
   use_default_mappings = true,
+  trash = {
+    command = nil -- by default: powershell script on windows, `trash` or `osascript` on macOS, and `gio trash` or Neo-tree's freedesktop trash implementation on other Unixes
+  },
   -- source_selector provides clickable tabs to switch between sources.
   source_selector = {
     winbar = false, -- toggle to show selector on winbar
@@ -215,6 +222,7 @@ local config = {
       folder_open = "",
       folder_empty = "󰉖",
       folder_empty_open = "󰷏",
+      selected = "󰐾",
       use_filtered_colors = true, -- Whether to use a different highlight when the file is filtered (hidden, dotfile, etc.).
       -- The next two settings are only a fallback, if you use nvim-web-devicons and configure default icons there
       -- then these will never be used.
@@ -291,6 +299,7 @@ local config = {
     },
     symlink_target = {
       enabled = false,
+      target_display = "auto", -- "auto", "force_relative", or "force_absolute"
       text_format = " ➛ %s", -- %s will be replaced with the symlink target's path.
     },
   },
@@ -406,6 +415,19 @@ local config = {
       nowait = true,
     },
     mappings = {
+      ["<C-s>"] = {
+        "quick_jump",
+        config = {
+          -- This will automaticly open / toggle the target node after jumping.
+          -- You can set it to `nil` to perform only the jump action,
+          -- or write your own callback function.
+          on_jump = "open_or_toggle",
+          jump_labels = "jfkdlsahgnuvrbytmiceoxwpqz",
+        }
+      },
+      ["<Tab>"] = "select",
+      ["<C-S-i>"] = "invert_selection",
+      ["<C-;>"] = "clear_selection",
       ["<space>"] = {
           "toggle_node",
           nowait = false, -- disable `nowait` if you have existing combos starting with this char that you want to use
@@ -451,6 +473,9 @@ local config = {
       },
       ["A"] = "add_directory", -- also accepts the config.show_path and config.insert_as options.
       ["d"] = "delete",
+      ["T"] = "trash",
+      ["u"] = "undo",  -- currently only supports trash.
+      ["U"] = "restore_from_trash", -- only works on files that are in the recycle bin
       ["r"] = "rename",
       ["y"] = "copy_to_clipboard",
       ["x"] = "cut_to_clipboard",
@@ -654,9 +679,11 @@ local config = {
         ["gu"] = "git_unstage_file",
         ["gU"] = "git_undo_last_commit",
         ["ga"] = "git_add_file",
+        ["gt"] = "git_toggle_file_stage",
         ["gr"] = "git_revert_file",
         ["gc"] = "git_commit",
         ["gp"] = "git_push",
+        ["gl"] = "git_pull",
         ["gg"] = "git_commit_and_push",
         ["i"] = "show_file_details", -- see `:h neo-tree-file-actions` for options to customize the window.
         ["b"] = "rename_basename",
@@ -672,7 +699,9 @@ local config = {
   },
   document_symbols = {
     follow_cursor = false,
+    follow_tree_cursor = false, -- Automatically show symbol location when moving cursor in the tree
     client_filters = "first",
+    ignore_symbols = {}, -- LSP symbol kind names to hide, e.g. { "Variable", "Field" }
     renderers = {
       root = {
         {"indent"},
@@ -702,6 +731,10 @@ local config = {
         ["c"] = "noop",
         ["m"] = "noop",
         ["a"] = "noop",
+        ["T"] = "noop",
+        ["<C-r>"] = "noop",
+        ["u"] = "noop",
+        ["U"] = "noop",
         ["/"] = "filter",
         ["f"] = "filter_on_submit",
       },
@@ -749,7 +782,7 @@ local config = {
       -- Parameter = { icon = ' ', hl = '@parameter' },
       -- StaticMethod = { icon = '󰠄 ', hl = 'Function' },
       -- Macro = { icon = ' ', hl = 'Macro' },
-    }
+    },
   },
   example = {
     renderers = {

@@ -21,9 +21,9 @@ local wrap = function(func)
   return utils.wrap(func, M.name)
 end
 
----@return neotree.sources.filesystem.State
+---@return neotree.sources.filesystem.StateWithTree
 local get_state = function(tabid)
-  return manager.get_state(M.name, tabid) --[[@as neotree.sources.filesystem.State]]
+  return manager.get_state(M.name, tabid) --[[@as neotree.sources.filesystem.StateWithTree]]
 end
 
 local follow_internal = function(callback, force_show, async)
@@ -157,10 +157,11 @@ M._navigate_internal = function(state, path, path_to_reveal, callback, async)
     log.debug("navigate_internal: in path_to_reveal, state.position=", state.position.node_id)
     fs_scan.get_items(state, nil, path_to_reveal, callback)
   else
-    local is_current = state.current_position == "current"
+    local winpos = state.current_position
     local follow_file = state.follow_current_file.enabled
       and not is_search
-      and not is_current
+      and winpos ~= "current"
+      and winpos ~= "float"
       and manager.get_path_to_reveal()
     local handled = false
     if utils.truthy(follow_file) then
@@ -181,12 +182,17 @@ M._navigate_internal = function(state, path, path_to_reveal, callback, async)
     manager.set_cwd(state)
   end
   local config = require("neo-tree").config
-  if config.enable_git_status and not is_search and config.git_status_async then
-    git.status_async(state.path, state.git_base, config.git_status_async_options)
+  if config.enable_git_status and not is_search then
+    if config.git_status_async_options then
+      git.status_async(state.path, state.git_base_by_worktree, config.git_status_async_options)
+    else
+      git.status(state.path, state.git_base_by_worktree, false)
+    end
   end
 end
 
 ---Navigate to the given path.
+---@param state neotree.sources.filesystem.State
 ---@param path string? Path to navigate to. If empty, will navigate to the cwd.
 ---@param path_to_reveal string? Node to focus after the items are loaded.
 ---@param callback function? Callback to call after the items are loaded.
@@ -198,7 +204,7 @@ M.navigate = function(state, path, path_to_reveal, callback, async)
   end, 100, utils.debounce_strategy.CALL_FIRST_AND_LAST)
 end
 
----@param state neotree.State
+---@param state neotree.sources.filesystem.State
 M.reset_search = function(state, refresh, open_current_node)
   log.trace("reset_search")
   -- Cancel any pending search
@@ -372,6 +378,8 @@ M.setup = function(config, global_config)
     end
   end
 
+  local git_status_async_enabled = global_config.enable_git_status
+    and global_config.git_status_async
   --Configure events for before_render
   if config.before_render then
     --convert to new event system
@@ -384,19 +392,12 @@ M.setup = function(config, global_config)
         end
       end,
     })
-  elseif global_config.enable_git_status and global_config.git_status_async then
-    manager.subscribe(M.name, {
-      event = events.GIT_STATUS_CHANGED,
-      handler = wrap(manager.git_status_changed),
-    })
-  elseif global_config.enable_git_status then
+  elseif global_config.enable_git_status and not global_config.git_status_async then
     manager.subscribe(M.name, {
       event = events.BEFORE_RENDER,
+      ---@param state neotree.State
       handler = function(state)
-        local this_state = get_state()
-        if state == this_state then
-          state.git_status_lookup = git.status(state.git_base)
-        end
+        git.status(state.path, state.git_base_by_worktree, false)
       end,
     })
   end
@@ -405,9 +406,11 @@ M.setup = function(config, global_config)
   if global_config.enable_git_status then
     manager.subscribe(M.name, {
       event = events.GIT_EVENT,
-      handler = function()
-        manager.refresh(M.name)
-      end,
+      handler = wrap(manager.refresh),
+    })
+    manager.subscribe(M.name, {
+      event = events.GIT_STATUS_CHANGED,
+      handler = wrap(manager.git_status_changed),
     })
   end
 
@@ -415,10 +418,16 @@ M.setup = function(config, global_config)
   if config.use_libuv_file_watcher then
     manager.subscribe(M.name, {
       event = events.FS_EVENT,
-      handler = wrap(manager.refresh),
+      handler = function(details)
+        manager.refresh(M.name)
+        if git_status_async_enabled then
+          if details and details.afile and git.find_existing_worktree(details.afile) then
+            git.status_async(details.afile, nil, global_config.git_status_async_options)
+          end
+        end
+      end,
     })
   else
-    require("neo-tree.sources.filesystem.lib.fs_watch").unwatch_all()
     if global_config.enable_refresh_on_write then
       manager.subscribe(M.name, {
         event = events.VIM_BUFFER_CHANGED,
@@ -482,9 +491,9 @@ M.setup = function(config, global_config)
 end
 
 ---Expands or collapses the current node.
----@param state neotree.sources.filesystem.State
+---@param state neotree.sources.filesystem.StateWithTree
 ---@param node NuiTree.Node
----@param path_to_reveal string
+---@param path_to_reveal string?
 ---@param skip_redraw boolean?
 ---@param recursive boolean?
 ---@param callback function?
@@ -524,7 +533,7 @@ M.toggle_directory = function(state, node, path_to_reveal, skip_redraw, recursiv
 end
 
 M.prefetcher = {
-  ---@param state neotree.sources.filesystem.State
+  ---@param state neotree.sources.filesystem.StateWithTree
   ---@param node NuiTree.Node
   prefetch = function(state, node)
     if node.type ~= "directory" then

@@ -103,6 +103,9 @@
 ---@field created neotree.Component.Common.Created?
 ---@field symlink_target neotree.Component.Common.SymlinkTarget?
 
+---@class neotree.Config.Trash
+---@field command neotree.trash.Command?
+
 ---@alias neotree.Config.BorderStyle "NC"|"rounded"|"single"|"solid"|"double"|""
 
 ---@class (exact) neotree.Config.Base
@@ -120,6 +123,7 @@
 ---@field enable_cursor_hijack boolean
 ---@field git_status_async boolean
 ---@field git_status_async_options neotree.Config.GitStatusAsync
+---@field git_status_scope_to_path boolean
 ---@field hide_root_node boolean
 ---@field keep_altfile boolean
 ---@field retain_hidden_root_indent boolean
@@ -141,6 +145,7 @@
 ---@field nesting_rules neotree.filenesting.Rule[]
 ---@field commands table<string, neotree.Config.TreeCommand?>
 ---@field window neotree.Config.Window
+---@field trash neotree.Config.Trash
 ---
 ---@field filesystem neotree.Config.Filesystem
 ---@field buffers neotree.Config.Buffers

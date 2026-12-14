@@ -4,16 +4,126 @@
 -- https://github.com/mhartington/dotfiles
 -- and modified to fit neo-tree's api.
 -- Permalink: https://github.com/mhartington/dotfiles/blob/7560986378753e0c047d940452cb03a3b6439b11/config/nvim/lua/mh/filetree/init.lua
-local api = vim.api
 local uv = vim.uv or vim.loop
 local scan = require("plenary.scandir")
 local utils = require("neo-tree.utils")
 local inputs = require("neo-tree.ui.inputs")
+local trash = require("neo-tree.trash")
 local events = require("neo-tree.events")
 local log = require("neo-tree.log")
 local Path = require("plenary.path")
 
 local M = {}
+
+local internal_hooks = {}
+
+---@type string?
+local _file_completion_root
+
+---@alias neotree.sources.filesystem.lib.fs_actions._filter (fun(abspath: string, nodetype: string):boolean)?
+local _file_completion_filter
+
+---@param arglead string
+---@param cmdline string
+---@param cursorpos integer
+---@return string[]
+M._file_completion = function(arglead, cmdline, cursorpos)
+  assert(_file_completion_root, "No file completion root specified for file compleiton")
+  local in_external_vim_ui_input = vim.bo[0].buftype == "prompt"
+  if in_external_vim_ui_input then
+    -- HACK: in snacks.input (and presumably other vim.ui.input windows that use getcompletion()),
+    -- cursor col/row seem to be stuck at (1,0). Assume we are at the end of the cmdline if so.
+    cursorpos = math.max(cursorpos, #cmdline)
+  end
+
+  local cmdline_before_cursor = cmdline:sub(1, cursorpos)
+
+  local input_root = _file_completion_root
+  if #input_root == 0 then
+    -- Path needs some sort of actual path, derive path from cmdline before cursor instead
+    local drive, root, tail = utils.path_splitroot(cmdline_before_cursor)
+    input_root = drive .. root
+    cmdline_before_cursor = tail
+  end
+
+  local globexpr = vim.endswith(cmdline_before_cursor, "*") and cmdline_before_cursor
+    or cmdline .. "*"
+
+  ---Escape for globpath
+  local escaped_root = input_root:gsub(",", "\\,")
+  ---@type string[]
+  local fullpath_matches = vim.fn.globpath(escaped_root, globexpr, true, true, true)
+
+  ---@type string[]
+  local formatted_results = {}
+  local drive, root, tail = utils.path_splitroot(input_root)
+  local root_is_anchor = #drive + #root > 0 and #tail == 0
+  -- if input root is /, we cutoff the root itself
+  -- If it's longer (like /home), cutoff the root + the next path separator
+  local result_cutoff = #input_root + (root_is_anchor and 1 or 2)
+  for _, fullpath in ipairs(fullpath_matches) do
+    local stat = uv.fs_stat(fullpath)
+    if not _file_completion_filter or _file_completion_filter(fullpath, stat) then
+      local result = fullpath:sub(result_cutoff)
+      if stat and stat.type == "directory" then
+        result = result .. utils.path_separator
+      end
+      formatted_results[#formatted_results + 1] = result
+    end
+  end
+
+  return formatted_results
+end
+
+---@param root string
+---@param filter neotree.sources.filesystem.lib.fs_actions._filter
+---@return string completefunc_str
+local setup_file_completion = function(root, filter)
+  _file_completion_root = root
+  _file_completion_filter = filter
+  return "customlist,v:lua.require'neo-tree.sources.filesystem.lib.fs_actions'._file_completion"
+end
+
+---@param unescaped string
+---@return string escaped
+---@nodiscard
+local escape_filename = function(unescaped)
+  if utils.is_windows then
+    ---filenames can't contain special names in windows
+    return unescaped
+  end
+
+  -- Escape backslashes first, then convert actual newlines
+  return (unescaped:gsub([[\]], [[\\]]):gsub("\n", [[\n]]))
+end
+
+---@param escaped string
+---@return string unescaped
+---@nodiscard
+local unescape_filename = function(escaped)
+  if utils.is_windows then
+    ---filenames can't contain special names in windows
+    return escaped
+  end
+
+  -- Decode double backslashes and \n tokens simultaneously
+  local replacements = {
+    ["\\\\"] = "\\",
+    ["\\n"] = "\n",
+  }
+
+  return (escaped:gsub([[(\[\n])]], replacements))
+end
+
+---@param path string
+local count_children = function(path)
+  return #scan.scan_dir(path, {
+    hidden = true,
+    respect_gitignore = false,
+    add_dirs = true,
+    depth = 1,
+  })
+end
 
 ---@param a uv.fs_stat.result?
 ---@param b uv.fs_stat.result?
@@ -153,76 +263,64 @@ local function rename_buffer(old_path, new_path)
 end
 
 local folder_perm = tonumber("755", 8)
-local function create_all_parents(path)
-  local function create_all_as_folders(in_path)
-    if not uv.fs_stat(in_path) then
-      local parent, _ = utils.split_path(in_path)
-      if parent then
-        create_all_as_folders(parent)
-      end
-      uv.fs_mkdir(in_path, folder_perm)
+local function create_parent_folders(in_path)
+  if not uv.fs_stat(in_path) then
+    local parent, _ = utils.split_path(in_path)
+    if parent then
+      create_parent_folders(parent)
     end
+    uv.fs_mkdir(in_path, folder_perm)
   end
+end
 
+local function create_all_parents(path)
   local parent_path, _ = utils.split_path(path)
-  create_all_as_folders(parent_path)
+  create_parent_folders(parent_path)
 end
 
 -- Gets a non-existing filename from the user and executes the callback with it.
 ---@param source string
 ---@param destination string
----@param using_root_directory string?
----@param name_chosen_callback fun(string)
+---@param input_root string
+---@param on_new_filename fun(string)
 ---@param first_message string?
-local function get_unused_name(
-  source,
-  destination,
-  using_root_directory,
-  name_chosen_callback,
-  first_message
-)
-  if not rename_is_safe(source, destination) then
-    local parent_path, name
-    if not using_root_directory then
-      parent_path, name = utils.split_path(destination)
-    elseif #using_root_directory > 0 then
-      parent_path = destination:sub(1, #using_root_directory)
-      name = destination:sub(#using_root_directory + 2)
-    else
-      parent_path = nil
-      name = destination
-    end
-
-    local message = first_message or name .. " already exists. Please enter a new name: "
-    inputs.input(message, name, function(new_name)
-      if new_name and string.len(new_name) > 0 then
-        local new_path = parent_path and parent_path .. utils.path_separator .. new_name or new_name
-        get_unused_name(source, new_path, using_root_directory, name_chosen_callback)
-      end
-    end)
-  else
-    name_chosen_callback(destination)
+local function get_unused_name(source, destination, input_root, on_new_filename, first_message)
+  if rename_is_safe(source, destination) then
+    on_new_filename(destination)
+    return
   end
+
+  local parent_path, name
+  if #input_root > 0 then
+    parent_path = destination:sub(1, #input_root)
+    name = destination:sub(#input_root + 2)
+  else
+    parent_path = nil
+    name = destination
+  end
+
+  local message = first_message or name .. " already exists. Please enter a new name: "
+  inputs.input(message, escape_filename(name), function(new_name)
+    if not new_name or #new_name == 0 then
+      return
+    end
+    new_name = unescape_filename(new_name)
+    local new_path = parent_path and parent_path .. utils.path_separator .. new_name or new_name
+    get_unused_name(source, new_path, input_root, on_new_filename)
+  end, {}, setup_file_completion(input_root))
 end
 
----Copy Node
+---Move node
 ---@generic S : string
 ---@generic D : string?
 ---@param source S
 ---@param destination D
 ---@param callback fun(source: S, destination: D|S)
----@param using_root_directory string?
-M.move_node = function(source, destination, callback, using_root_directory)
-  log.trace(
-    "Moving node:",
-    source,
-    "to",
-    destination,
-    ", using root directory:",
-    using_root_directory
-  )
+---@param input_root string
+M.move_node = function(source, destination, callback, input_root)
+  log.trace("Moving node:", source, "to", destination, ", using root directory:", input_root)
   local _, name = utils.split_path(source)
-  get_unused_name(source, destination or source, using_root_directory, function(dest)
+  get_unused_name(source, destination or source, input_root, function(dest)
     local parent_of_dest, _ = utils.split_path(dest)
     if source == parent_of_dest then
       log.warn("Cannot move " .. source .. " to itself")
@@ -236,6 +334,17 @@ M.move_node = function(source, destination, callback, using_root_directory)
 
     -- Resolve user-inputted relative paths out of the absolute paths
     dest = utils.normalize_path(dest)
+    local complete = vim.schedule_wrap(function()
+      rename_buffer(source, dest)
+      events.fire_event(events.FILE_MOVED, {
+        source = source,
+        destination = dest,
+      })
+      if callback then
+        callback(source, dest)
+      end
+    end)
+
     local function move_file()
       create_all_parents(dest)
       uv.fs_rename(source, dest, function(err)
@@ -243,18 +352,7 @@ M.move_node = function(source, destination, callback, using_root_directory)
           log.error("Could not move the files from", source, "to", dest, ":", err)
           return
         end
-        vim.schedule(function()
-          rename_buffer(source, dest)
-        end)
-        vim.schedule(function()
-          events.fire_event(events.FILE_MOVED, {
-            source = source,
-            destination = dest,
-          })
-          if callback then
-            callback(source, dest)
-          end
-        end)
+        complete()
       end)
     end
     local event_result = events.fire_event(events.BEFORE_FILE_MOVE, {
@@ -263,6 +361,7 @@ M.move_node = function(source, destination, callback, using_root_directory)
       callback = move_file,
     }) or {}
     if event_result.handled then
+      complete()
       return
     end
     move_file()
@@ -305,10 +404,10 @@ end
 ---@param source S
 ---@param destination D
 ---@param callback fun(source: S, destination: D|S)
----@param using_root_directory string?
-M.copy_node = function(source, destination, callback, using_root_directory)
+---@param input_root string
+M.copy_node = function(source, destination, callback, input_root)
   local _, name = utils.split_path(source)
-  get_unused_name(source, destination or source, using_root_directory, function(dest)
+  get_unused_name(source, destination or source, input_root, function(dest)
     local parent_of_dest, _ = utils.split_path(dest)
     if source == parent_of_dest then
       log.warn("Cannot copy " .. source .. " to itself")
@@ -369,33 +468,36 @@ M.copy_node = function(source, destination, callback, using_root_directory)
 end
 
 --- Create a new directory
-M.create_directory = function(in_directory, callback, using_root_directory)
+---@param in_directory string
+---@param callback fun(destination: string)
+---@param input_root string
+M.create_directory = function(in_directory, callback, input_root)
   local base
-  if type(using_root_directory) == "string" then
-    if in_directory == using_root_directory then
+  if type(input_root) == "string" then
+    if in_directory == input_root then
       base = ""
-    elseif #using_root_directory > 0 then
-      base = in_directory:sub(#using_root_directory + 2) .. utils.path_separator
+    elseif #input_root > 0 then
+      base = in_directory:sub(#input_root + 2) .. utils.path_separator
     else
       base = in_directory .. utils.path_separator
     end
   else
     base = vim.fn.fnamemodify(in_directory .. utils.path_separator, ":~")
-    using_root_directory = false
   end
 
-  inputs.input("Enter name for new directory:", base, function(destinations)
+  inputs.input("Enter name for new directory:", escape_filename(base), function(destinations)
     if not destinations then
       return
     end
 
     for _, destination in ipairs(utils.brace_expand(destinations)) do
+      destination = destination and unescape_filename(destination)
       if not destination or destination == base then
         return
       end
 
-      if using_root_directory then
-        destination = utils.path_join(using_root_directory, destination)
+      if input_root then
+        destination = utils.path_join(input_root, destination)
       else
         destination = vim.fn.fnamemodify(destination, ":p")
       end
@@ -420,23 +522,25 @@ M.create_directory = function(in_directory, callback, using_root_directory)
         end
       end)
     end
-  end)
+  end, {}, setup_file_completion(input_root))
 end
 
 --- Create Node
-M.create_node = function(in_directory, callback, using_root_directory)
+---@param in_directory string the directory to default to
+---@param callback fun(destination: string)
+---@param input_root string the root of the input
+M.create_node = function(in_directory, callback, input_root)
   local base
-  if type(using_root_directory) == "string" then
-    if in_directory == using_root_directory then
+  if type(input_root) == "string" then
+    if in_directory == input_root then
       base = ""
-    elseif #using_root_directory > 0 then
-      base = in_directory:sub(#using_root_directory + 2) .. utils.path_separator
+    elseif #input_root > 0 then
+      base = in_directory:sub(#input_root + 2) .. utils.path_separator
     else
       base = in_directory .. utils.path_separator
     end
   else
     base = vim.fn.fnamemodify(in_directory .. utils.path_separator, ":~")
-    using_root_directory = false
   end
 
   local dir_ending = '"/"'
@@ -444,20 +548,21 @@ M.create_node = function(in_directory, callback, using_root_directory)
     dir_ending = dir_ending .. string.format(' or "%s"', utils.path_separator)
   end
   local msg = "Enter name for new file or directory (dirs end with a " .. dir_ending .. "):"
-  inputs.input(msg, base, function(destinations)
+  inputs.input(msg, escape_filename(base), function(destinations)
     if not destinations then
       return
     end
 
     for _, destination in ipairs(utils.brace_expand(destinations)) do
+      destination = destination and unescape_filename(destination)
       if not destination or destination == base then
         return
       end
       local is_dir = vim.endswith(destination, "/")
         or vim.endswith(destination, utils.path_separator)
 
-      if using_root_directory then
-        destination = utils.path_join(using_root_directory, destination)
+      if input_root then
+        destination = utils.path_join(input_root, destination)
       else
         destination = vim.fn.fnamemodify(destination, ":p")
       end
@@ -499,13 +604,42 @@ M.create_node = function(in_directory, callback, using_root_directory)
       end
       complete()
     end
-  end)
+  end, {}, setup_file_completion(input_root))
 end
 
+---@param dir_path string
+---@return boolean success
+local function delete_dir_with_commands(dir_path)
+  -- first try using native system commands, which are recursive
+  if utils.is_windows then
+    local delete_ok, result =
+      utils.execute_command({ "cmd.exe", "/c", "rmdir", "/s", "/q", vim.fn.shellescape(dir_path) })
+    if not delete_ok then
+      log.at.debug.format(
+        "Could not delete directory '%s' with rmdir: %s",
+        dir_path,
+        table.concat(result, "\n")
+      )
+      return false
+    end
+  else
+    local delete_ok, result = utils.execute_command({ "rm", "-Rf", dir_path })
+    if not delete_ok then
+      log.at.debug.format(
+        "Could not delete directory '%s' with rm: %s",
+        dir_path,
+        table.concat(result, "\n")
+      )
+      return false
+    end
+  end
+
+  return true
+end
 ---Recursively delete a directory and its children.
 ---@param dir_path string Directory to delete.
 ---@return boolean success Whether the directory was deleted.
-local function delete_dir(dir_path)
+local function delete_dir_with_libuv(dir_path)
   local handle = uv.fs_scandir(dir_path)
   if type(handle) == "string" then
     log.error(handle)
@@ -525,7 +659,7 @@ local function delete_dir(dir_path)
 
     local child_path = dir_path .. "/" .. child_name
     if t == "directory" then
-      local success = delete_dir(child_path)
+      local success = delete_dir_with_libuv(child_path)
       if not success then
         log.error("failed to delete ", child_path)
         return false
@@ -541,40 +675,24 @@ local function delete_dir(dir_path)
   return uv.fs_rmdir(dir_path) or false
 end
 
--- Delete Node
-M.delete_node = function(path, callback, noconfirm)
-  local _, name = utils.split_path(path)
-  local msg = string.format("Are you sure you want to delete '%s'?", name)
+---@param path string
+---@param callback fun(path: string)?
+internal_hooks.on_file_deleted = function(path, callback)
+  vim.schedule(function()
+    events.fire_event(events.FILE_DELETED, path)
+    if callback then
+      callback(path)
+    end
+  end)
+end
 
+---@param path string
+---@param callback fun(path: string)?
+local delete = function(path, callback)
   log.trace("Deleting node:", path)
   local _type = "unknown"
-  local stat = uv.fs_stat(path)
-  if stat then
-    _type = stat.type
-    if _type == "link" then
-      local link_to = uv.fs_readlink(path)
-      if not link_to then
-        log.error("Could not read link")
-        return
-      end
-      local target_file = uv.fs_stat(link_to)
-      if target_file then
-        _type = target_file.type
-      end
-      _type = uv.fs_stat(link_to).type
-    end
-    if _type == "directory" then
-      local children = scan.scan_dir(path, {
-        hidden = true,
-        respect_gitignore = false,
-        add_dirs = true,
-        depth = 1,
-      })
-      if #children > 0 then
-        msg = "WARNING: Dir not empty! " .. msg
-      end
-    end
-  else
+  local stat = uv.fs_lstat(path)
+  if not stat then
     log.warn("Could not read file/dir:", path, stat, ", attempting to delete anyway...")
     -- Guess the type by whether it appears to have an extension
     if path:match("%.(.+)$") then
@@ -582,74 +700,66 @@ M.delete_node = function(path, callback, noconfirm)
     else
       _type = "directory"
     end
+  else
+    _type = stat.type
+    if _type == "link" then
+      local target_file = uv.fs_stat(path)
+      _type = target_file and target_file.type or _type
+    end
+  end
+
+  local event_result = events.fire_event(events.BEFORE_FILE_DELETE, path) or {}
+  if event_result.handled then
+    internal_hooks.on_file_deleted(path, callback)
     return
   end
 
-  local do_delete = function()
-    local complete = vim.schedule_wrap(function()
-      events.fire_event(events.FILE_DELETED, path)
-      if callback then
-        callback(path)
-      end
-    end)
-
-    local event_result = events.fire_event(events.BEFORE_FILE_DELETE, path) or {}
-    if event_result.handled then
-      complete()
+  if _type == "directory" then
+    local success = delete_dir_with_commands(path) or delete_dir_with_libuv(path)
+    -- Fallback to using libuv if native commands fail
+    if not success then
+      log.error("Could not remove directory:", path)
       return
     end
-
-    if _type == "directory" then
-      -- first try using native system commands, which are recursive
-      local success = false
-      if utils.is_windows then
-        local result =
-          vim.fn.system({ "cmd.exe", "/c", "rmdir", "/s", "/q", vim.fn.shellescape(path) })
-        local error = vim.v.shell_error
-        if error ~= 0 then
-          log.debug("Could not delete directory '", path, "' with rmdir: ", result)
-        else
-          log.info("Deleted directory ", path)
-          success = true
-        end
-      else
-        local result = vim.fn.system({ "rm", "-Rf", path })
-        local error = vim.v.shell_error
-        if error ~= 0 then
-          log.debug("Could not delete directory '", path, "' with rm: ", result)
-        else
-          log.info("Deleted directory ", path)
-          success = true
-        end
-      end
-      -- Fallback to using libuv if native commands fail
-      if not success then
-        success = delete_dir(path)
-        if not success then
-          return log.error("Could not remove directory: " .. path)
-        end
-      end
-    else
-      local success = uv.fs_unlink(path)
-      if not success then
-        return log.error("Could not remove file: " .. path)
-      end
-      clear_buffer(path)
-    end
-    complete()
-  end
-
-  if noconfirm then
-    do_delete()
   else
+    if not uv.fs_unlink(path) then
+      log.error("Could not remove file:", path)
+      return
+    end
+    clear_buffer(path)
+  end
+  log.info("Deleted", _type, path)
+  internal_hooks.on_file_deleted(path, callback)
+end
+
+-- Delete Node
+---@param path string
+---@param callback fun(string)?
+---@param noconfirm boolean?
+M.delete_node = function(path, callback, noconfirm)
+  local _, name = utils.split_path(path)
+  local children_count = uv.fs_stat(path) == "directory" and count_children(path) or -1
+  if noconfirm then
+    delete(path, callback)
+  else
+    local msg = string.format("Are you sure you want to delete '%s'?", name)
+    if children_count > 0 then
+      msg = ("WARNING: Dir has %s %s! %s"):format(
+        children_count,
+        children_count == 1 and "child" or "children",
+        msg
+      )
+    end
     inputs.confirm(msg, function(confirmed)
       if confirmed then
-        do_delete()
+        delete(path, callback)
       end
     end)
   end
 end
 
+---@param paths_to_delete string[]
+---@param callback fun(path)?
 M.delete_nodes = function(paths_to_delete, callback)
   local msg = "Are you sure you want to delete " .. #paths_to_delete .. " items?"
   inputs.confirm(msg, function(confirmed)
@@ -658,9 +768,10 @@ M.delete_nodes = function(paths_to_delete, callback)
     end
 
     for _, path in ipairs(paths_to_delete) do
-      M.delete_node(path, nil, true)
+      delete(path, nil)
     end
 
+    ---Should be refactored in 4.0 or something. this should callback with paths instead
     if callback then
       vim.schedule(function()
         callback(paths_to_delete[#paths_to_delete])
@@ -669,35 +780,186 @@ M.delete_nodes = function(paths_to_delete, callback)
   end)
 end
 
-local rename_node = function(msg, name, get_destination, path, callback)
-  inputs.input(msg, name, function(new_name)
+---@param paths string[]
+---@param callback fun(paths: string[])?
+internal_hooks.on_files_trashed = function(paths, callback)
+  ---Check each path to see if it was actually trashed
+  local trashed_paths = {}
+  for _, path in ipairs(paths) do
+    if not vim.uv.fs_lstat(path) then
+      trashed_paths[#trashed_paths + 1] = path
+    end
+  end
+  vim.schedule(function()
+    for _, path in ipairs(trashed_paths) do
+      events.fire_event(events.FILE_DELETED, path)
+    end
+    if callback then
+      callback(paths)
+    end
+  end)
+end
+
+---@param path string
+---@param callback fun(path: string)?
+---@param state neotree.State?
+M.trash_node = function(path, callback, state)
+  local _, name = utils.split_path(path)
+
+  log.trace("Trashing node:", path)
+  local stat = uv.fs_stat(path)
+
+  local displayed_name = name
+  if stat and stat.type == "directory" then
+    displayed_name = name .. utils.path_separator
+  end
+  local msg = string.format("Are you sure you want to trash '%s'?", displayed_name)
+  inputs.confirm(msg, function(confirmed)
+    if not confirmed then
+      return
+    end
+
+    local event_result = events.fire_event(events.BEFORE_FILE_DELETE, path) or {}
+    if event_result.handled then
+      internal_hooks.on_file_deleted(path, callback)
+      return
+    end
+
+    local paths = { path }
+    local success, err, restorefunc = trash.trash(paths)
+    if not success then
+      log.error("Could not trash " .. path, err)
+      return
+    end
+
+    if state and restorefunc then
+      table.insert(state.undostack, restorefunc)
+    end
+    clear_buffer(path)
+    internal_hooks.on_file_deleted(path, callback)
+  end)
+end
+
+---@param paths string[]
+---@param callback fun(paths: string[])?
+---@param state neotree.State?
+M.trash_nodes = function(paths, callback, state)
+  local msg = "Are you sure you want to trash " .. #paths .. " items?"
+  inputs.confirm(msg, function(confirmed)
+    if not confirmed then
+      return
+    end
+
+    local success, err, restorefunc = trash.trash(paths)
+    if not success then
+      log.error(err)
+    end
+
+    if state and restorefunc then
+      table.insert(state.undostack, restorefunc)
+    end
+
+    for _, path in ipairs(paths) do
+      if not uv.fs_lstat(path) then
+        clear_buffer(path)
+      end
+    end
+
+    internal_hooks.on_files_trashed(paths, callback)
+  end)
+end
+
+---@param path string
+---@param callback fun(path: string)?
+M.restore_node_from_trash = function(path, callback)
+  local _, name = utils.split_path(path)
+
+  log.trace("Restoring node:", path)
+  local stat = uv.fs_stat(path)
+
+  local displayed_name = name
+  if stat and stat.type == "directory" then
+    displayed_name = name .. utils.path_separator
+  end
+  local msg = string.format("Are you sure you want to restore '%s'?", displayed_name)
+  inputs.confirm(msg, function(confirmed)
+    if not confirmed then
+      return
+    end
+
+    local event_result = events.fire_event(events.BEFORE_FILE_DELETE, path) or {}
+    if event_result.handled then
+      internal_hooks.on_file_deleted(path, callback)
+      return
+    end
+
+    local paths = { path }
+    local success, err = trash.restore(paths)
+    if not success then
+      log.error("Could not restore " .. path .. " from trash", err)
+      return
+    end
+
+    internal_hooks.on_file_deleted(path, callback)
+  end)
+end
+
+---@param paths string[]
+---@param callback fun(paths: string[])?
+M.restore_nodes_from_trash = function(paths, callback)
+  local msg = "Are you sure you want to restore " .. #paths .. " items?"
+  inputs.confirm(msg, function(confirmed)
+    if not confirmed then
+      return
+    end
+
+    local success, err = trash.restore(paths)
+    if not success then
+      log.error(err)
+    end
+
+    internal_hooks.on_files_trashed(paths, callback)
+  end)
+end
+
+---@alias neotree.sources.filesystem.ActionCallbacks.OnRename fun(source: string, destination: string)
+
+---@param prompt string
+---@param default_name string?
+---@param resolve_destination fun(input: string):string
+---@param source string
+---@param on_rename neotree.sources.filesystem.ActionCallbacks.OnRename?
+local rename_node = function(prompt, default_name, resolve_destination, source, on_rename)
+  inputs.input(prompt, default_name and escape_filename(default_name), function(new_name)
     -- If cancelled
     if not new_name or new_name == "" then
       log.info("Operation canceled")
       return
     end
 
-    local destination = get_destination(new_name)
+    new_name = unescape_filename(new_name)
 
-    if not rename_is_safe(path, destination) then
+    local destination = resolve_destination(new_name)
+
+    if not rename_is_safe(source, destination) then
       log.warn(destination, " already exists, canceling")
       return
     end
 
     local complete = vim.schedule_wrap(function()
-      rename_buffer(path, destination)
+      rename_buffer(source, destination)
       events.fire_event(events.FILE_RENAMED, {
-        source = path,
+        source = source,
         destination = destination,
       })
-      if callback then
-        callback(path, destination)
+      if on_rename then
+        on_rename(source, destination)
       end
       log.info("Renamed " .. new_name .. " successfully")
     end)
 
     local function fs_rename()
-      uv.fs_rename(path, destination, function(err)
+      uv.fs_rename(source, destination, function(err)
         if err then
           log.warn("Could not rename the files")
           return
@@ -707,7 +969,7 @@ local rename_node = function(msg, name, get_destination, path, callback)
     end
 
     local event_result = events.fire_event(events.BEFORE_FILE_RENAME, {
-      source = path,
+      source = source,
       destination = destination,
       callback = fs_rename,
     }) or {}
@@ -716,37 +978,41 @@ local rename_node = function(msg, name, get_destination, path, callback)
       return
     end
     fs_rename()
-  end)
+  end, {}, setup_file_completion(source))
 end
 
 -- Rename Node
-M.rename_node = function(path, callback)
+---@param path string
+---@param on_rename neotree.sources.filesystem.ActionCallbacks.OnRename?
+M.rename_node = function(path, on_rename)
   local parent_path, name = utils.split_path(path)
-  local msg = string.format('Enter new name for "%s":', name)
+  local prompt = string.format('Enter new name for "%s":', name)
 
-  local get_destination = function(new_name)
+  local resolve_destination = function(new_name)
     return parent_path .. utils.path_separator .. new_name
   end
 
-  rename_node(msg, name, get_destination, path, callback)
+  rename_node(prompt, name, resolve_destination, path, on_rename)
 end
 
 -- Rename Node Base Name
-M.rename_node_basename = function(path, callback)
-  local parent_path, name = utils.split_path(path)
-  local base_name = vim.fn.fnamemodify(path, ":t:r")
-  local extension = vim.fn.fnamemodify(path, ":e")
+---@param source string
+---@param on_rename neotree.sources.filesystem.ActionCallbacks.OnRename?
+M.rename_node_basename = function(source, on_rename)
+  local parent_path, name = utils.split_path(source)
+  local base_name = vim.fn.fnamemodify(source, ":t:r")
+  local extension = vim.fn.fnamemodify(source, ":e")
 
-  local msg = string.format('Enter new base name for "%s":', name)
+  local prompt = string.format('Enter new base name for "%s":', name)
 
-  local get_destination = function(new_base_name)
+  local resolve_destination = function(new_base_name)
     return parent_path
       .. utils.path_separator
       .. new_base_name
       .. (extension:len() == 0 and "" or "." .. extension)
   end
 
-  rename_node(msg, base_name, get_destination, path, callback)
+  rename_node(prompt, base_name, resolve_destination, source, on_rename)
 end
 
 return M

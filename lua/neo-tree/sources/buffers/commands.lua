@@ -21,13 +21,17 @@ end
 
 M.buffer_delete = function(state)
   local node = state.tree:get_node()
-  if node then
-    if node.type == "message" then
-      return
-    end
-    vim.api.nvim_buf_delete(node.extra.bufnr, { force = false, unload = false })
-    refresh()
+  if not node then
+    return
   end
+  if node.type == "message" then
+    return
+  end
+  local bufnr = node.extra and node.extra.bufnr
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.api.nvim_buf_delete(bufnr, { force = false, unload = false })
+  end
+  refresh()
 end
 
 ---Marks node as copied, so that it can be pasted somewhere else.
@@ -55,7 +59,13 @@ M.copy = function(state)
 end
 
 M.move = function(state)
-  cc.move(state, redraw)
+  local function navigate(_, destination)
+    -- redraw()
+    vim.schedule(function()
+      buffers.navigate(state, nil, destination)
+    end)
+  end
+  cc.move(state, navigate)
 end
 
 M.show_debug_info = cc.show_debug_info
@@ -73,6 +83,9 @@ end
 M.delete = function(state)
   cc.delete(state, refresh)
 end
+M.trash = function(state)
+  cc.delete(state, refresh)
+end
 
 ---Navigate up one level.
 M.navigate_up = function(state)
@@ -84,6 +97,10 @@ M.refresh = refresh
 
 M.rename = function(state)
   cc.rename(state, refresh)
+end
+
+M.rename_basename = function(state)
+  cc.rename_basename(state, refresh)
 end
 
 M.set_root = function(state)

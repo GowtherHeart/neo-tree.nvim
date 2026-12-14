@@ -59,9 +59,10 @@ vim.api.nvim_create_autocmd({ "WinEnter" }, {
     -- prune history
     local win_count = #tab_windows
     if win_count > 100 then
+      ---@diagnostic disable-next-line: deprecated
       if table.move then
         utils.prior_windows[tabid] =
-          require("neo-tree.utils._compat").table_move(tab_windows, 80, win_count, 1, {})
+          require("neo-tree.utils._compat").luajit.table_move(tab_windows, 80, win_count, 1, {})
         return
       end
 
@@ -144,7 +145,10 @@ vim.api.nvim_create_autocmd("WinClosed", {
         vim.schedule(function()
           log.warn(message)
           vim.cmd("rightbelow vertical split")
-          vim.api.nvim_win_set_width(0, state.window.width or 40)
+          require("neo-tree.utils._compat").nvim_win_set_width(
+            remaining_pane,
+            state.window.width or 40
+          )
           vim.cmd("b " .. buf_name)
         end)
         return
